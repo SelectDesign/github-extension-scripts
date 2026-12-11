@@ -528,7 +528,9 @@
       token
     );
     const files = (payload.files || [])
-      .map((file) => `${file.filename}:${file.sha}:${file.additions}:${file.deletions}`)
+      .map((file) =>
+        [file.status, file.previous_filename || "", file.filename, file.sha, file.additions, file.deletions].join(":")
+      )
       .sort();
     const commits = (payload.commits || []).map((entry) => ({
       oid: entry.sha,

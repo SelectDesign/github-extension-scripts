@@ -329,6 +329,16 @@ test("keeps a force push that rewrote an earlier commit but kept the last one", 
   assert.equal(await verdict(compareResponder(diffs, main)), false);
 });
 
+test("keeps a force push that renamed a different file to the same name", async () => {
+  const main = activity({ timeline: [forcePush("b1", "a1")], headRefOid: "a1" });
+  const renamed = (from, sha) => ({
+    ...pullDiff("f1", [[sha, "Move config"]]),
+    files: [{ filename: "config.ex", previous_filename: from, status: "renamed", sha: "f1", additions: 0, deletions: 0 }],
+  });
+  const diffs = { "main...b1": renamed("old_config.ex", "b1"), "main...a1": renamed("legacy_config.ex", "a1") };
+  assert.equal(await verdict(compareResponder(diffs, main)), false);
+});
+
 test("keeps a force push when GitHub capped the list of changed files", async () => {
   const main = activity({ timeline: [forcePush("b1", "a1")], headRefOid: "a1" });
   const diffs = {
