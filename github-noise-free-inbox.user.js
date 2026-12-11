@@ -24,8 +24,10 @@
 // when you have not reviewed the PR):
 // - Merged and closed PRs are marked done, unless after closing someone @-mentioned you, or a person
 //   (not a bot) commented on a PR you wrote. Replying after closing counts as having seen them.
+// - Code is compared with the commit you last reviewed. When you have not reviewed the PR, it is
+//   compared with the head before the first force push in the newest burst, if there was one.
+// - Rebases are ignored: the PR's own diff is identical before and after.
 // - Merges of another branch into the PR branch ("Merge branch 'main' into …") are ignored.
-// - Force pushes are ignored when the PR's own diff is identical before and after (a rebase).
 // - Commits from sub-PRs merged into this PR's head branch are ignored when you approved the sub-PR
 //   and nothing but branch merges landed on it after your approval.
 // - Approvals by others are ignored on PRs you reviewed but did not author. On your own PRs they
@@ -86,12 +88,15 @@
           author { login }
           state
           closedAt
+          baseRefName
           headRefName
+          headRefOid
           reviews(last: 50) {
             nodes {
               state
               submittedAt
               author { login }
+              commit { oid }
             }
           }
           timelineItems(last: 40, itemTypes: [${TIMELINE_ITEM_TYPES.join(", ")}]) {
@@ -108,14 +113,8 @@
               }
               ... on HeadRefForcePushedEvent {
                 createdAt
-                beforeCommit {
-                  oid
-                  parents(first: 1) { nodes { oid } }
-                }
-                afterCommit {
-                  oid
-                  parents(first: 1) { nodes { oid } }
-                }
+                beforeCommit { oid }
+                afterCommit { oid }
               }
               ... on IssueComment { createdAt body author { __typename login } }
               ... on PullRequestReview {
@@ -478,14 +477,12 @@
 
   // Returns the oids of commits that came from sub-PRs merged into this PR's head branch after the
   // viewer approved them. Those commits do not change the viewer's assessment of this PR.
-  async function commitsFromApprovedChildPulls(pr, token, commitNodes, { login, headRefName }) {
+  async function commitsFromApprovedChildPulls(pr, token, commits, { login, headRefName }) {
     const covered = new Set();
     if (!login || !headRefName) return covered;
     const numbers = [
       ...new Set(
-        commitNodes
-          .map((node) => referencedPullNumber(node.commit))
-          .filter((number) => number && number !== pr.number)
+        commits.map(referencedPullNumber).filter((number) => number && number !== pr.number)
       ),
     ];
     if (!numbers.length || numbers.length > MAX_CHILD_PULLS) return covered;
@@ -505,64 +502,88 @@
     return covered;
   }
 
-  async function uniqueDiffFingerprint(pr, onto, head, token) {
+  // The PR's own changes as of `head`: the diff from where `head` branched off the base branch, and
+  // the commits on `head` that the base branch doesn't have. Changes the base branch brought in
+  // through a merge or rebase are left out. `complete` is false when GitHub truncated the commit list.
+  async function pullDiffAt(pr, token, baseRefName, head) {
     const payload = await apiOk(
       "GET",
-      `/repos/${pr.owner}/${pr.repo}/compare/${onto}...${head}`,
+      `/repos/${pr.owner}/${pr.repo}/compare/${baseRefName}...${head}`,
       token
     );
     const files = (payload.files || [])
       .map((file) => `${file.filename}:${file.sha}:${file.additions}:${file.deletions}`)
       .sort();
-    return `${payload.ahead_by ?? files.length}:${files.join("|")}`;
+    const commits = (payload.commits || []).map((entry) => ({
+      oid: entry.sha,
+      message: entry.commit?.message,
+      parents: { totalCount: entry.parents?.length ?? 0 },
+    }));
+    return {
+      fingerprint: `${payload.ahead_by ?? files.length}:${files.join("|")}`,
+      commits,
+      complete: commits.length >= (payload.total_commits ?? commits.length),
+    };
   }
 
-  async function isRebaseOnlyForcePush(pr, token, node) {
-    const before = node.beforeCommit;
-    const after = node.afterCommit;
-    const beforeOnto = before?.parents?.nodes?.[0]?.oid;
-    const afterOnto = after?.parents?.nodes?.[0]?.oid;
-    if (!before?.oid || !after?.oid || !beforeOnto || !afterOnto) return false;
-    if (before.oid === after.oid) return true;
-    const [left, right] = await Promise.all([
-      uniqueDiffFingerprint(pr, beforeOnto, before.oid, token),
-      uniqueDiffFingerprint(pr, afterOnto, after.oid, token),
+  // True when the PR's code at its current head needs nothing new from someone who saw it at
+  // `referenceOid`. Either the PR's diff is unchanged (a rebase), or the head descends from the
+  // reference and every commit added since is a merge from another branch or comes from a sub-PR the
+  // viewer approved. Commits are judged by ancestry, not dates, because a commit's date is when it
+  // was written, which can be before the reference even when it was pushed after.
+  async function codeUnchangedSince(pr, token, referenceOid, { baseRefName, headRefOid, login, headRefName }) {
+    if (!referenceOid || !headRefOid || !baseRefName) return false;
+    if (referenceOid === headRefOid) return true;
+    const [before, after] = await Promise.all([
+      pullDiffAt(pr, token, baseRefName, referenceOid),
+      pullDiffAt(pr, token, baseRefName, headRefOid),
     ]);
-    const ok = Boolean(left) && left === right;
-    console.info(LOG, "rebase compare", prKey(pr), { ok, before: before.oid, after: after.oid, left, right });
-    return ok;
+    const sameDiff = before.fingerprint === after.fingerprint;
+    console.info(LOG, "code compare", prKey(pr), { sameDiff, reference: referenceOid, head: headRefOid });
+    if (sameDiff) return true;
+    if (!before.complete || !after.complete) return false;
+    if (!after.commits.some((commit) => commit.oid === referenceOid)) return false;
+
+    const seen = new Set(before.commits.map((commit) => commit.oid));
+    const changes = after.commits.filter(
+      (commit) => !seen.has(commit.oid) && !isMergeFromOtherBranchCommit(commit)
+    );
+    if (!changes.length) return true;
+    const covered = await commitsFromApprovedChildPulls(pr, token, changes, { login, headRefName });
+    return changes.every((commit) => covered.has(commit.oid));
   }
 
   function meaningfulNodesSince(nodes, sinceMs) {
     return nodes.filter((node) => nodeTime(node) > sinceMs);
   }
 
-  async function isBranchUpdateOnly(pr, token, nodes, { login, ownReview, ownPr, headRefName } = {}) {
+  // Code activity is judged against a reference commit when there is one: the commit the viewer
+  // reviewed, or else the head before the first force push in the window. Without either, each
+  // commit in the window must be a merge from another branch or come from an approved sub-PR.
+  async function isBranchUpdateOnly(pr, token, nodes, context = {}) {
+    const { login, ownReview, ownPr, reviewedOid } = context;
     if (!nodes.length) return false;
-    const leftover = [];
-    const pushes = [];
+    const commits = [];
+    let firstPush = null;
     for (const node of nodes) {
-      if (isNoiseCommitNode(node)) continue;
       if (node.__typename === "ClosedEvent") continue;
       if (ownReview && !ownPr && isOtherApprovalNode(node, login)) continue;
       if (isForcePushNode(node)) {
-        pushes.push(node);
+        if (!firstPush) firstPush = node;
         continue;
       }
       if (node.__typename === "PullRequestCommit") {
-        leftover.push(node);
+        if (!isNoiseCommitNode(node)) commits.push(node.commit);
         continue;
       }
       return false;
     }
-    if (leftover.length && !pushes.length) {
-      const covered = await commitsFromApprovedChildPulls(pr, token, leftover, { login, headRefName });
-      if (leftover.some((node) => !covered.has(node.commit?.oid))) return false;
-    }
-    for (const push of pushes) {
-      if (!(await isRebaseOnlyForcePush(pr, token, push))) return false;
-    }
-    return true;
+    const referenceOid = reviewedOid || firstPush?.beforeCommit?.oid;
+    if (referenceOid) return codeUnchangedSince(pr, token, referenceOid, context);
+    if (firstPush) return false;
+    if (!commits.length) return true;
+    const covered = await commitsFromApprovedChildPulls(pr, token, commits, context);
+    return commits.every((commit) => covered.has(commit?.oid));
   }
 
   // Conversation comments, review summaries, and inline review comments, in one list.
@@ -818,19 +839,24 @@
         detail: pull.state.toLowerCase(),
       };
     }
-    const latestReviewAt = Math.max(
-      0,
-      ...(pull.reviews?.nodes || [])
-        .filter((review) => review.author?.login === login && review.state && review.state !== "PENDING")
-        .map((review) => Date.parse(review.submittedAt) || 0)
-    );
+    const latestReview = (pull.reviews?.nodes || [])
+      .filter((review) => review.author?.login === login && review.state && review.state !== "PENDING")
+      .reduce(
+        (latest, review) =>
+          (Date.parse(review.submittedAt) || 0) > (Date.parse(latest?.submittedAt) || 0) ? review : latest,
+        null
+      );
+    const latestReviewAt = Date.parse(latestReview?.submittedAt) || 0;
 
     const window = latestReviewAt ? meaningfulNodesSince(nodes, latestReviewAt) : latestClusterNodes(nodes);
     const noise = await isBranchUpdateOnly(pr, token, window, {
       login,
       ownReview: Boolean(latestReviewAt),
       ownPr: Boolean(login) && pull.author?.login === login,
+      reviewedOid: latestReviewAt ? latestReview.commit?.oid : null,
+      baseRefName: pull.baseRefName,
       headRefName: pull.headRefName,
+      headRefOid: pull.headRefOid,
     });
     return {
       noise,

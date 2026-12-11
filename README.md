@@ -32,8 +32,9 @@ It dismisses a notification when the only new activity is:
 - **Bookkeeping**, like labels, mentions, review requests, and project moves.
 
 Anything else keeps the notification: new commits, comments, reviews asking for changes, the PR
-being reopened, and so on. When the script can't tell, for example because a request failed, it keeps
-the notification.
+being reopened, and so on. New commits are judged against the commit you last reviewed, not by their
+dates, so a commit written before your review but pushed after it still counts. When the script can't
+tell, for example because a request failed, it keeps the notification.
 
 The rules are also listed in the comment at the top of
 [`github-noise-free-inbox.user.js`](github-noise-free-inbox.user.js).

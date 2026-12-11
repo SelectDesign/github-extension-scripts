@@ -77,10 +77,11 @@ function loadScript(respond = () => ({})) {
   return context.__exports;
 }
 
-const review = (state, submittedAt = REVIEWED_AT, login = VIEWER) => ({
+const review = (state, submittedAt = REVIEWED_AT, login = VIEWER, oid = null) => ({
   state,
   submittedAt,
   author: { login },
+  commit: oid ? { oid } : null,
 });
 
 const commitNode = (oid, message, { at = AFTER_REVIEW, parents = 1 } = {}) => ({
@@ -102,14 +103,16 @@ const reviewNode = (state, login, at = AFTER_REVIEW, { draftedAt = at } = {}) =>
   author: { login },
 });
 
-function activity({ author = "author", reviews = [review("APPROVED")], timeline = [] } = {}) {
+function activity({ author = "author", reviews = [review("APPROVED")], timeline = [], headRefOid = "head" } = {}) {
   return {
     data: {
       viewer: { login: VIEWER },
       repository: {
         pullRequest: {
           author: { login: author },
+          baseRefName: "main",
           headRefName: "feature",
+          headRefOid,
           reviews: { nodes: reviews },
           timelineItems: { nodes: timeline },
         },
@@ -148,6 +151,32 @@ function graphqlResponder({ main, child }) {
     throw new Error("Unexpected GraphQL query");
   };
 }
+
+// A compare API response: the PR's diff (one file, identified by its blob sha) and its commits,
+// each given as [oid, message, parentCount].
+const pullDiff = (fileSha, commits) => ({
+  ahead_by: commits.length,
+  total_commits: commits.length,
+  files: [{ filename: "app.ex", sha: fileSha, additions: 3, deletions: 1 }],
+  commits: commits.map(([sha, message, parents = 1]) => ({
+    sha,
+    commit: { message },
+    parents: Array.from({ length: parents }, () => ({})),
+  })),
+});
+
+// diffs maps "base...head" to the compare response for that range. Any other compare fails the test.
+function compareResponder(diffs, main) {
+  const graphql = graphqlResponder({ main });
+  return (method, url, body) => {
+    const range = url.match(/\/compare\/(.+)$/)?.[1];
+    if (!range) return graphql(method, url, body);
+    if (!diffs[range]) throw new Error(`Unexpected compare ${range}`);
+    return diffs[range];
+  };
+}
+
+const BASE_MERGE = "Merge branch 'main' into feature";
 
 async function verdict(responder) {
   const script = loadScript(responder);
@@ -262,38 +291,110 @@ test("keeps another reviewer's approval on my own PR", async () => {
   assert.equal(await verdict(graphqlResponder({ main })), false);
 });
 
-test("dismisses a force push that only rebased the PR", async () => {
-  const push = {
-    __typename: "HeadRefForcePushedEvent",
-    createdAt: AFTER_REVIEW,
-    beforeCommit: { oid: "b1", parents: { nodes: [{ oid: "base1" }] } },
-    afterCommit: { oid: "a1", parents: { nodes: [{ oid: "base2" }] } },
-  };
-  const sameDiff = { ahead_by: 1, files: [{ filename: "app.ex", sha: "f1", additions: 3, deletions: 1 }] };
-  const respond = (method, url, body) => {
-    if (url.includes("/compare/")) return sameDiff;
-    return graphqlResponder({ main: activity({ timeline: [push] }) })(method, url, body);
-  };
-  assert.equal(await verdict(respond), true);
+const forcePush = (before, after, at = AFTER_REVIEW) => ({
+  __typename: "HeadRefForcePushedEvent",
+  createdAt: at,
+  beforeCommit: { oid: before },
+  afterCommit: { oid: after },
 });
 
-test("keeps a force push that changed the PR's diff", async () => {
-  const push = {
-    __typename: "HeadRefForcePushedEvent",
-    createdAt: AFTER_REVIEW,
-    beforeCommit: { oid: "b1", parents: { nodes: [{ oid: "base1" }] } },
-    afterCommit: { oid: "a1", parents: { nodes: [{ oid: "base2" }] } },
+test("dismisses a force push that only rebased the PR", async () => {
+  const main = activity({ timeline: [forcePush("b1", "a1")], headRefOid: "a1" });
+  const diffs = {
+    "main...b1": pullDiff("f1", [["b0", "Start widget"], ["b1", "Finish widget"]]),
+    "main...a1": pullDiff("f1", [["a0", "Start widget"], ["a1", "Finish widget"]]),
   };
-  const respond = (method, url, body) => {
-    if (url.includes("base1...b1")) {
-      return { ahead_by: 1, files: [{ filename: "app.ex", sha: "f1", additions: 3, deletions: 1 }] };
-    }
-    if (url.includes("base2...a1")) {
-      return { ahead_by: 1, files: [{ filename: "app.ex", sha: "f2", additions: 9, deletions: 1 }] };
-    }
-    return graphqlResponder({ main: activity({ timeline: [push] }) })(method, url, body);
+  assert.equal(await verdict(compareResponder(diffs, main)), true);
+});
+
+test("keeps a force push that rewrote an earlier commit but kept the last one", async () => {
+  const main = activity({ timeline: [forcePush("b1", "a1")], headRefOid: "a1" });
+  const diffs = {
+    "main...b1": pullDiff("f1", [["b0", "Start widget"], ["b1", "Update README"]]),
+    "main...a1": pullDiff("f2", [["a0", "Start widget"], ["a1", "Update README"]]),
   };
-  assert.equal(await verdict(respond), false);
+  assert.equal(await verdict(compareResponder(diffs, main)), false);
+});
+
+test("keeps a rebase followed by a new commit", async () => {
+  const main = activity({
+    reviews: [],
+    timeline: [forcePush("b1", "a1"), commitNode("c2", "Add widget settings")],
+    headRefOid: "c2",
+  });
+  const diffs = {
+    "main...b1": pullDiff("f1", [["b1", "Add widget"]]),
+    "main...c2": pullDiff("f2", [["a1", "Add widget"], ["c2", "Add widget settings"]]),
+  };
+  assert.equal(await verdict(compareResponder(diffs, main)), false);
+});
+
+test("dismisses activity when the head is still the commit I reviewed", async () => {
+  const main = activity({
+    reviews: [review("APPROVED", REVIEWED_AT, VIEWER, "r1")],
+    timeline: [reviewNode("APPROVED", "teammate")],
+    headRefOid: "r1",
+  });
+  assert.equal(await verdict(compareResponder({}, main)), true);
+});
+
+test("dismisses a base-branch merge after my review that changed the PR's diff", async () => {
+  const main = activity({
+    reviews: [review("APPROVED", REVIEWED_AT, VIEWER, "r1")],
+    timeline: [commitNode("m1", BASE_MERGE, { parents: 2 })],
+    headRefOid: "m1",
+  });
+  const diffs = {
+    "main...r1": pullDiff("f1", [["r1", "Add widget"]]),
+    "main...m1": pullDiff("f2", [["r1", "Add widget"], ["m1", BASE_MERGE, 2]]),
+  };
+  assert.equal(await verdict(compareResponder(diffs, main)), true);
+});
+
+test("keeps a commit written before my review but pushed after it", async () => {
+  const main = activity({
+    reviews: [review("APPROVED", REVIEWED_AT, VIEWER, "r1")],
+    timeline: [
+      commitNode("c1", "Fix the bug", { at: "2025-12-31T00:00:00Z" }),
+      commitNode("m1", BASE_MERGE, { parents: 2 }),
+    ],
+    headRefOid: "m1",
+  });
+  const diffs = {
+    "main...r1": pullDiff("f1", [["r1", "Add widget"]]),
+    "main...m1": pullDiff("f2", [["r1", "Add widget"], ["c1", "Fix the bug"], ["m1", BASE_MERGE, 2]]),
+  };
+  assert.equal(await verdict(compareResponder(diffs, main)), false);
+});
+
+test("keeps a force push that dropped commits I reviewed", async () => {
+  const main = activity({
+    reviews: [review("APPROVED", REVIEWED_AT, VIEWER, "r2")],
+    timeline: [forcePush("r2", "r1")],
+    headRefOid: "r1",
+  });
+  const diffs = {
+    "main...r2": pullDiff("f2", [["r1", "Add widget"], ["r2", "Handle empty input"]]),
+    "main...r1": pullDiff("f1", [["r1", "Add widget"]]),
+  };
+  assert.equal(await verdict(compareResponder(diffs, main)), false);
+});
+
+test("dismisses a sub-PR I approved, judged from the commit I reviewed", async () => {
+  const main = activity({
+    reviews: [review("APPROVED", REVIEWED_AT, VIEWER, "r1")],
+    timeline: [commitNode("s1", "Add widget (#42)")],
+    headRefOid: "s1",
+  });
+  const diffs = {
+    "main...r1": pullDiff("f1", [["r1", "Start feature"]]),
+    "main...s1": pullDiff("f2", [["r1", "Start feature"], ["s1", "Add widget (#42)"]]),
+  };
+  const child = { data: { repository: { p0: childPull() } } };
+  const compare = compareResponder(diffs, main);
+  const respond = (method, url, body) =>
+    body?.query?.includes("p0: pullRequest") ? child : compare(method, url, body);
+  assert.equal(await verdict(respond), true);
 });
 
 test("rejects when GitHub refuses the PR query, so the caller keeps the notification", async () => {
