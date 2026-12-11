@@ -74,7 +74,11 @@ function compareVersions(left, right) {
 
 function fileAtRef(ref, file) {
   try {
-    return execFileSync("git", ["show", `${ref}:${file}`], { cwd: root, encoding: "utf8" });
+    return execFileSync("git", ["show", `${ref}:${file}`], {
+      cwd: root,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
   } catch {
     return null;
   }
