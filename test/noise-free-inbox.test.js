@@ -14,6 +14,7 @@ const vm = require("node:vm");
 const SCRIPT_PATH = path.join(__dirname, "..", "github-noise-free-inbox.user.js");
 const EXPORTED = [
   "checkFailureSections",
+  "dismissInboxRow",
   "inspectPullNotification",
   "isMergeFromOtherBranchMessage",
   "referencedPullNumber",
@@ -484,6 +485,25 @@ test("keeps a replacement token saved while a request with the old token was in 
   const script = loadScript(() => ({ status: 401, payload: { message: "Bad credentials" } }), store);
   await assert.rejects(script.inspectPullNotification(PR, "old-token"), { kind: "token" });
   assert.equal(store.get("githubToken"), "new-token");
+});
+
+test("restores a row GitHub didn't mark done, without its spinner, so a later pass can retry it", async () => {
+  const { dismissInboxRow } = loadScript();
+  const attributes = new Map();
+  let spinnerRemoved = false;
+  const row = {
+    hidden: false,
+    getAttribute: (name) => attributes.get(name) ?? null,
+    setAttribute: (name, value) => attributes.set(name, value),
+    removeAttribute: (name) => attributes.delete(name),
+    // No Done form on the row, as when GitHub changes its inbox page.
+    querySelector: (selector) =>
+      selector.includes("spinner") ? { remove: () => (spinnerRemoved = true) } : null,
+  };
+  assert.equal(await dismissInboxRow({ row, key: "SelectDesign/rta-api#100" }), false);
+  assert.equal(row.hidden, false);
+  assert.equal(attributes.size, 0);
+  assert.equal(spinnerRemoved, true);
 });
 
 test("groups failed checks into one alert section per kind, naming the repos", () => {

@@ -957,13 +957,17 @@
   }
 
   // Resolves false when GitHub didn't mark the row done. The row is shown again so a notification
-  // never disappears from view while still being in the inbox.
-  async function dismissInboxRow(row) {
+  // never disappears from view while still being in the inbox. Its PR counts as kept, so the filter
+  // doesn't retry the Done request on every pass. Saving a token or reloading the page tries again.
+  async function dismissInboxRow({ row, key }) {
     if (!row || row.getAttribute(FILTERED_ATTR)) return true;
     row.setAttribute(FILTERED_ATTR, "1");
     row.hidden = true;
     if (await markNotificationDone(row)) return true;
+    row.removeAttribute(FILTERED_ATTR);
     row.hidden = false;
+    clearRowSpinner(row);
+    keptKeys.add(key);
     return false;
   }
 
@@ -1028,7 +1032,7 @@
             kept += 1;
             continue;
           }
-          archives.push(dismissInboxRow(item.row));
+          archives.push(dismissInboxRow(item));
         } catch (error) {
           if (superseded()) return;
           console.warn(LOG, "inbox filter failed", item.key, error);
