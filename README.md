@@ -27,8 +27,9 @@ It dismisses a notification when the only new activity is:
 - **Sub-PRs you already approved were merged into this PR's branch.** For example, a feature branch
   PR picks up the squash commit of a smaller PR you approved. If the sub-PR changed after your
   approval (other than merging its base), the notification stays.
-- **Someone else approved a PR you reviewed but didn't write.** On your own PRs, approvals stay,
-  because you want to know when you can merge.
+- **Someone else approved a PR you reviewed but didn't write**, without leaving a comment. An
+  approval with a summary or inline comments stays. On your own PRs, approvals stay, because you
+  want to know when you can merge.
 - **Bookkeeping**, like labels, mentions, review requests, and project moves.
 
 Anything else keeps the notification: new commits, comments, reviews asking for changes, the PR

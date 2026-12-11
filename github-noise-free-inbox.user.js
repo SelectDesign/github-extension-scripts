@@ -30,8 +30,8 @@
 // - Merges of another branch into the PR branch ("Merge branch 'main' into …") are ignored.
 // - Commits from sub-PRs merged into this PR's head branch are ignored when you approved the sub-PR
 //   and nothing but branch merges landed on it after your approval.
-// - Approvals by others are ignored on PRs you reviewed but did not author. On your own PRs they
-//   stay, because you want to know when you can merge.
+// - Approvals by others with no comment are ignored on PRs you reviewed but did not author. On your
+//   own PRs they stay, because you want to know when you can merge.
 // - Labels, mentions, review requests, and similar bookkeeping events are ignored.
 // Anything else keeps the notification. So does a PR with more activity in the window than one
 // query returns (the last 40 timeline items). A status line above the list reports what was dismissed.
@@ -443,12 +443,16 @@
     return node?.__typename === "HeadRefForcePushedEvent";
   }
 
+  // A bare approval from someone else. An approval with a summary or inline comments can ask the
+  // viewer something, so it is not treated as bookkeeping.
   function isOtherApprovalNode(node, login) {
     return (
       node?.__typename === "PullRequestReview" &&
       node.state === "APPROVED" &&
       Boolean(node.author?.login) &&
-      node.author.login !== login
+      node.author.login !== login &&
+      !String(node.body || "").trim() &&
+      !node.comments?.nodes?.length
     );
   }
 

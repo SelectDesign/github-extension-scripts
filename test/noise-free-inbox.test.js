@@ -287,6 +287,20 @@ test("dismisses another reviewer's approval on a PR I reviewed but did not autho
   assert.equal(await verdict(graphqlResponder({ main: activity({ timeline }) })), true);
 });
 
+test("keeps another reviewer's approval that leaves a comment", async () => {
+  const approval = { ...reviewNode("APPROVED", "teammate"), body: "LGTM, but @reviewer can you check the migration?" };
+  assert.equal(await verdict(graphqlResponder({ main: activity({ timeline: [approval] }) })), false);
+});
+
+test("keeps another reviewer's approval with inline comments", async () => {
+  const approval = {
+    ...reviewNode("APPROVED", "teammate"),
+    body: "",
+    comments: { nodes: [{ createdAt: AFTER_REVIEW, body: "Is this index needed?", author: { login: "teammate" } }] },
+  };
+  assert.equal(await verdict(graphqlResponder({ main: activity({ timeline: [approval] }) })), false);
+});
+
 test("keeps a review drafted before mine but submitted after it", async () => {
   const timeline = [
     reviewNode("CHANGES_REQUESTED", "teammate", AFTER_REVIEW, { draftedAt: "2025-12-31T00:00:00Z" }),
