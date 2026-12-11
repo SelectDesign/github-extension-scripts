@@ -73,6 +73,10 @@ The token can't approve, merge, push, comment, or change anything.
 ### Check that it's working
 
 - The status line above your notifications says `Inbox filter: dismissed N, kept N`.
+- No red **Noise-Free Inbox isn't fully working** box appears over the inbox. That box shows up
+  whenever the script can't do its job: no token saved, a rejected token, PRs it couldn't check, or
+  notifications GitHub wouldn't mark done. Each problem says what to fix. **Dismiss for a day**
+  hides those problems for 24 hours. A different problem still shows right away.
 - The browser console (Cmd+Option+J on a Mac) shows one `[noise-free-inbox]` line per PR, with
   `noise: true` for dismissed rows and `noise: false` for kept ones.
 
@@ -80,9 +84,12 @@ The token can't approve, merge, push, comment, or change anything.
 
 | What you see | What it means |
 | --- | --- |
-| `Inbox filter idle: no GitHub token` | No token saved yet. Click **Save a token**. |
-| `Resource not accessible by personal access token` in the console | The token is missing a permission, or doesn't cover that repo. Check both permissions and the repo list. |
-| `Could not resolve to a Repository` in the console | The PR is in a repo or org your token doesn't cover. Those notifications always stay. |
+| **Save a GitHub token to start filtering** | No token saved yet. Click **Save a token**. |
+| **GitHub rejected your token** | It expired or was revoked. Create a new one and click **Save a token**. |
+| **Your token is missing a permission** | Edit the token and add Pull requests Read and Contents Read. |
+| **Your token doesn't cover some repos** | Those repos aren't in the token's repository list, or are in another org. Add them to filter their notifications, or dismiss the alert. |
+| **N notifications couldn't be checked** | Something unexpected, like a timeout. Those rows stay in your inbox. The console has details. |
+| **N notifications couldn't be marked done** | GitHub refused the Done request, or changed its inbox page. Report it if it keeps happening. |
 | Nothing happens, no `[noise-free-inbox]` lines | The script isn't running. Check it's enabled in the Tampermonkey dashboard, then reload. |
 
 ### Known limitations

@@ -13,6 +13,7 @@ const vm = require("node:vm");
 
 const SCRIPT_PATH = path.join(__dirname, "..", "github-noise-free-inbox.user.js");
 const EXPORTED = [
+  "checkFailureSections",
   "inspectPullNotification",
   "isMergeFromOtherBranchMessage",
   "referencedPullNumber",
@@ -231,10 +232,11 @@ test("keeps a sub-PR merged into a different branch", async () => {
   assert.equal(await verdict(graphqlResponder({ main, child })), false);
 });
 
-test("keeps a sub-PR commit when the sub-PR lookup fails", async () => {
+test("fails the check when the sub-PR lookup fails, so the caller keeps and reports it", async () => {
   const main = activity({ timeline: [commitNode("s1", "Add widget (#42)")] });
   const child = { data: null, errors: [{ message: "Resource not accessible", path: ["repository", "p0"] }] };
-  assert.equal(await verdict(graphqlResponder({ main, child })), false);
+  const script = loadScript(graphqlResponder({ main, child }));
+  await assert.rejects(script.inspectPullNotification(PR, "token"), { kind: "permission" });
 });
 
 test("dismisses another reviewer's approval on a PR I reviewed but did not author", async () => {
@@ -288,7 +290,50 @@ test("keeps a force push that changed the PR's diff", async () => {
 test("rejects when GitHub refuses the PR query, so the caller keeps the notification", async () => {
   const main = { data: null, errors: [{ message: "Resource not accessible by personal access token" }] };
   const script = loadScript(graphqlResponder({ main }));
-  await assert.rejects(script.inspectPullNotification(PR, "token"), /Resource not accessible/);
+  await assert.rejects(script.inspectPullNotification(PR, "token"), {
+    kind: "permission",
+    message: /Resource not accessible/,
+  });
+});
+
+test("labels a rejected token so the alert can ask for a new one", async () => {
+  const script = loadScript(() => ({ status: 401, payload: { message: "Bad credentials" } }));
+  await assert.rejects(script.inspectPullNotification(PR, "token"), { kind: "token" });
+});
+
+test("groups failed checks into one alert section per kind, naming the repos", () => {
+  const { checkFailureSections } = loadScript();
+  const failure = (repo, number, kind, message = "boom") => ({
+    pr: { owner: "SelectDesign", repo, number },
+    kind,
+    message,
+  });
+  const sections = checkFailureSections([
+    failure("rta-ui", 1, "repo"),
+    failure("dev-tools", 2, "repo"),
+    failure("rta-ui", 3, "repo"),
+    failure("rta-api", 4, "other", "timed out"),
+  ]);
+  // Array.from copies the script's array into this realm, which deepEqual requires.
+  assert.deepEqual(
+    Array.from(sections, (section) => section.signature),
+    ["checks:repo:SelectDesign/dev-tools,SelectDesign/rta-ui", "checks:other:SelectDesign/rta-api"]
+  );
+  assert.match(sections[0].body, /SelectDesign\/dev-tools, SelectDesign\/rta-ui stayed in your inbox/);
+  assert.equal(sections[1].title, "1 notification couldn't be checked");
+  assert.match(sections[1].body, /SelectDesign\/rta-api#4: timed out/);
+});
+
+test("summarizes many unexpected failures without listing them all", () => {
+  const { checkFailureSections } = loadScript();
+  const failures = [1, 2, 3, 4, 5].map((number) => ({
+    pr: { owner: "SelectDesign", repo: "rta-api", number },
+    kind: "other",
+    message: "timed out",
+  }));
+  const [section] = checkFailureSections(failures);
+  assert.equal(section.title, "5 notifications couldn't be checked");
+  assert.match(section.body, /\(and 2 more\)/);
 });
 
 const CLOSED_AT = "2026-01-03T00:00:00Z";

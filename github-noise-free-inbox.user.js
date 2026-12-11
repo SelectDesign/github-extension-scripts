@@ -32,6 +32,9 @@
 //   stay, because you want to know when you can merge.
 // - Labels, mentions, review requests, and similar bookkeeping events are ignored.
 // Anything else keeps the notification. A status line above the list reports what was dismissed.
+// Problems that stop the script from working (no token, a rejected token, PR checks that failed,
+// Done requests GitHub refused) show in an alert box over the inbox. The user can dismiss each
+// problem for a day.
 // The token only reads PR history and diffs, so a read-only fine-grained token is enough. Rows are
 // marked done through GitHub's own inbox form with the browser session, not the token, because
 // GitHub's notifications API rejects fine-grained tokens. Only rows on the current page are checked.
@@ -44,6 +47,20 @@
   const FILTERED_ATTR = "data-tm-base-update";
   const FILTER_STATUS_ID = "tm-inbox-filter-status";
   const ROW_SPINNER_CLASS = "tm-inbox-filter-spinner";
+  const ALERT_ID = "tm-inbox-alert";
+  // Alert signatures the user dismissed, mapped to the time (epoch ms) each may show again.
+  const ALERT_SNOOZE_KEY = "alertSnoozes";
+  const ALERT_SNOOZE_MS = 24 * 60 * 60 * 1000;
+  const TOKEN_SETTINGS_LINK = {
+    label: "Open token settings",
+    href: "https://github.com/settings/personal-access-tokens",
+  };
+  const REPORT_LINK = {
+    label: "Report it",
+    href: "https://github.com/SelectDesign/github-extension-scripts/issues",
+  };
+  // Fatal failures stop the rest of the page's checks, since every request would fail the same way.
+  const FATAL_ERROR_KINDS = new Set(["token", "sso", "permission"]);
   // The only PR activity types the filter weighs. Labels, mentions, review requests, project moves,
   // cross-references, and other bookkeeping are never fetched. Some of those types also need
   // permissions beyond Pull requests read (cross-references from issues need Issues, for example),
@@ -169,6 +186,43 @@
     @keyframes tm-inbox-spin {
       to { transform: rotate(360deg); }
     }
+    #${ALERT_ID} {
+      position: fixed;
+      top: 72px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 100;
+      width: min(560px, calc(100vw - 32px));
+      padding: 16px;
+      font-size: 14px;
+      color: var(--fgColor-default, #1f2328);
+      background: var(--bgColor-default, #ffffff);
+      border: 1px solid var(--borderColor-danger-emphasis, #cf222e);
+      border-left-width: 6px;
+      border-radius: 8px;
+      box-shadow: var(--shadow-floating-large, 0 8px 24px rgba(140, 149, 159, 0.4));
+    }
+    #${ALERT_ID} .tm-inbox-alert-heading {
+      margin-bottom: 8px;
+      font-size: 16px;
+      font-weight: 600;
+    }
+    #${ALERT_ID} .tm-inbox-alert-section {
+      padding: 8px 0;
+      border-top: 1px solid var(--borderColor-muted, #d8dee4);
+    }
+    #${ALERT_ID} .tm-inbox-alert-section p {
+      margin: 4px 0 8px;
+    }
+    #${ALERT_ID} .tm-inbox-alert-section .btn {
+      margin-right: 8px;
+    }
+    #${ALERT_ID} .tm-inbox-alert-footer {
+      display: flex;
+      justify-content: flex-end;
+      padding-top: 8px;
+      border-top: 1px solid var(--borderColor-muted, #d8dee4);
+    }
   `);
 
   let mountQueued = false;
@@ -177,6 +231,11 @@
   let filterRan = false;
   const filterVerdicts = new Map();
   let previousVisibleKeys = new Set();
+  // Alert sections by source: "token" (none saved), "checks" (PR checks that failed), and "archive"
+  // (Done requests GitHub refused). Each source replaces its own sections after every run.
+  const alertSections = new Map();
+  let renderedAlertKey = "";
+  let tokenRejected = false;
 
   function onNotificationsPage() {
     return location.pathname === "/notifications" || location.pathname.startsWith("/notifications/");
@@ -200,7 +259,7 @@
 
   function shortError(error) {
     const raw = String(error?.message || error || "Request failed");
-    return raw.replace(/\s+/g, " ").trim().slice(0, 90);
+    return raw.replace(/\s+/g, " ").trim().replace(/\.$/, "").slice(0, 90);
   }
 
   function storedToken() {
@@ -270,7 +329,7 @@
       GM_deleteValue(TOKEN_KEY);
     }
     if (status < 200 || status >= 300) {
-      throw new Error(apiErrorMessage(status, payload));
+      throw githubError(status, payload?.message || `GitHub API ${status}`);
     }
     return payload;
   }
@@ -278,7 +337,9 @@
   async function graphql(token, query, variables) {
     const { status, payload } = await apiRequest("POST", "/graphql", token, { query, variables });
     if (status === 401) GM_deleteValue(TOKEN_KEY);
-    if (status < 200 || status >= 300) throw new Error(apiErrorMessage(status, payload));
+    if (status < 200 || status >= 300) {
+      throw githubError(status, payload?.message || `GitHub API ${status}`);
+    }
     if (payload?.errors?.length) {
       const paths = [
         ...new Set(
@@ -288,40 +349,55 @@
         ),
       ];
       console.warn(LOG, "GraphQL errors", paths, payload.errors);
-      throw new Error(payload.errors[0].message || "GraphQL error");
+      throw githubError(status, payload.errors[0].message || "GraphQL error");
     }
     return payload.data;
   }
 
-  function apiErrorMessage(status, payload) {
-    const message = payload?.message || `GitHub API ${status}`;
-    if (status === 401) return "Token rejected. Save a new one from the Tampermonkey menu.";
-    if (status === 403 && /sso/i.test(message)) {
-      return "Authorize this token for the org (SSO), then try again.";
-    }
-    if (status === 403 && /resource not accessible/i.test(message)) {
-      return "Token needs Pull requests and Contents: Read.";
-    }
-    return message;
+  // Sorts a GitHub failure by what the user has to fix. token: rejected, expired, or revoked.
+  // sso: not authorized for the org's single sign-on. permission: missing Pull requests or Contents
+  // read. repo: the token's repository list doesn't include the PR's repo. other: anything else.
+  function errorKind(status, message) {
+    if (status === 401) return "token";
+    if (/\bsso\b|saml/i.test(message)) return "sso";
+    if (/resource not accessible/i.test(message)) return "permission";
+    if (/could not resolve to a repository/i.test(message)) return "repo";
+    return "other";
   }
 
-  function markNotificationDone(row) {
+  function githubError(status, message) {
+    return Object.assign(new Error(message), { kind: errorKind(status, message) });
+  }
+
+  // Resolves true only when GitHub accepted the Done request. A missing form means GitHub changed
+  // its inbox page, which would otherwise hide rows without ever marking them done.
+  async function markNotificationDone(row) {
     const form = row?.querySelector(
       ".notification-list-item-actions form[action='/notifications/beta/archive']"
     );
-    if (!form) return;
+    if (!form) {
+      console.warn(LOG, "archive failed: no Done form on the row");
+      return false;
+    }
 
     const action = form.getAttribute("action") || "/notifications/beta/archive";
     const method = (form.getAttribute("method") || "post").toUpperCase();
-    fetch(action, {
-      method,
-      body: method === "GET" ? undefined : new FormData(form),
-      credentials: "same-origin",
-      headers: {
-        Accept: "text/html",
-        "X-Requested-With": "XMLHttpRequest",
-      },
-    }).catch((error) => console.warn(LOG, "archive failed", error));
+    try {
+      const response = await fetch(action, {
+        method,
+        body: method === "GET" ? undefined : new FormData(form),
+        credentials: "same-origin",
+        headers: {
+          Accept: "text/html",
+          "X-Requested-With": "XMLHttpRequest",
+        },
+      });
+      if (!response.ok) console.warn(LOG, "archive failed", response.status);
+      return response.ok;
+    } catch (error) {
+      console.warn(LOG, "archive failed", error);
+      return false;
+    }
   }
 
   function nodeTime(node) {
@@ -410,13 +486,7 @@
     ];
     if (!numbers.length || numbers.length > MAX_CHILD_PULLS) return covered;
 
-    let pulls;
-    try {
-      pulls = await loadChildPulls(pr, token, numbers);
-    } catch (error) {
-      console.warn(LOG, "child PR lookup failed", prKey(pr), numbers, error);
-      return covered;
-    }
+    const pulls = await loadChildPulls(pr, token, numbers);
     const approved = [];
     for (const pull of pulls) {
       if (!pull.merged || pull.baseRefName !== headRefName) continue;
@@ -450,18 +520,13 @@
     const afterOnto = after?.parents?.nodes?.[0]?.oid;
     if (!before?.oid || !after?.oid || !beforeOnto || !afterOnto) return false;
     if (before.oid === after.oid) return true;
-    try {
-      const [left, right] = await Promise.all([
-        uniqueDiffFingerprint(pr, beforeOnto, before.oid, token),
-        uniqueDiffFingerprint(pr, afterOnto, after.oid, token),
-      ]);
-      const ok = Boolean(left) && left === right;
-      console.info(LOG, "rebase compare", prKey(pr), { ok, before: before.oid, after: after.oid, left, right });
-      return ok;
-    } catch (error) {
-      console.warn(LOG, "rebase compare failed", prKey(pr), error);
-      return false;
-    }
+    const [left, right] = await Promise.all([
+      uniqueDiffFingerprint(pr, beforeOnto, before.oid, token),
+      uniqueDiffFingerprint(pr, afterOnto, after.oid, token),
+    ]);
+    const ok = Boolean(left) && left === right;
+    console.info(LOG, "rebase compare", prKey(pr), { ok, before: before.oid, after: after.oid, left, right });
+    return ok;
   }
 
   function meaningfulNodesSince(nodes, sinceMs) {
@@ -569,11 +634,158 @@
 
   function saveTokenAndRefilter() {
     if (!promptForToken(storedToken())) return;
+    tokenRejected = false;
     resetInboxFilterState();
     scheduleInboxFilter();
   }
 
+  function plural(count, noun) {
+    return `${count} ${noun}${count === 1 ? "" : "s"}`;
+  }
+
+  // Turns failed PR checks into alert sections, one per kind of failure (see errorKind). A section's
+  // signature names its kind and repos, so a dismissed alert returns early when a new repo breaks.
+  function checkFailureSections(failures) {
+    const byKind = new Map();
+    for (const failure of failures) {
+      byKind.set(failure.kind, [...(byKind.get(failure.kind) || []), failure]);
+    }
+    return [...byKind].map(([kind, list]) => {
+      const repos = [...new Set(list.map((failure) => `${failure.pr.owner}/${failure.pr.repo}`))].sort();
+      return { signature: `checks:${kind}:${repos.join(",")}`, ...checkFailureText(kind, list, repos) };
+    });
+  }
+
+  function checkFailureText(kind, list, repos) {
+    switch (kind) {
+      case "token":
+        return {
+          title: "GitHub rejected your token",
+          body: "It may have expired or been revoked. Nothing is filtered until you save a new one.",
+          action: "save-token",
+        };
+      case "sso":
+        return {
+          title: "Your token isn't authorized for the org",
+          body: "On your token settings page, choose Configure SSO and authorize the token for the org.",
+          link: TOKEN_SETTINGS_LINK,
+        };
+      case "permission":
+        return {
+          title: "Your token is missing a permission",
+          body: "It needs Pull requests Read and Contents Read. Nothing is filtered until you add them.",
+          link: TOKEN_SETTINGS_LINK,
+        };
+      case "repo":
+        return {
+          title: "Your token doesn't cover some repos",
+          body: `Notifications from ${repos.join(", ")} stayed in your inbox. Add those repos to your token to filter them.`,
+          link: TOKEN_SETTINGS_LINK,
+        };
+      default: {
+        const examples = list.slice(0, 3).map((failure) => `${prKey(failure.pr)}: ${failure.message}`);
+        const more = list.length > examples.length ? ` (and ${list.length - examples.length} more)` : "";
+        return {
+          title: `${plural(list.length, "notification")} couldn't be checked`,
+          body: `${examples.join("; ")}${more}. They stayed in your inbox. The browser console has details.`,
+        };
+      }
+    }
+  }
+
+  function setAlertSections(source, sections) {
+    if (sections.length) alertSections.set(source, sections);
+    else alertSections.delete(source);
+    renderAlert();
+  }
+
+  function activeAlertSections() {
+    const sections = [...alertSections.values()].flat();
+    if (!sections.length) return [];
+    const snoozes = GM_getValue(ALERT_SNOOZE_KEY, {}) || {};
+    const now = Date.now();
+    return sections.filter((section) => !(snoozes[section.signature] > now));
+  }
+
+  function snoozeAlertSections(sections) {
+    const now = Date.now();
+    const snoozes = Object.fromEntries(
+      Object.entries(GM_getValue(ALERT_SNOOZE_KEY, {}) || {}).filter(([, until]) => until > now)
+    );
+    for (const section of sections) snoozes[section.signature] = now + ALERT_SNOOZE_MS;
+    GM_setValue(ALERT_SNOOZE_KEY, snoozes);
+    renderAlert();
+  }
+
+  function alertButton(label, className, onClick) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = className;
+    button.textContent = label;
+    button.addEventListener("click", onClick);
+    return button;
+  }
+
+  function alertSectionElement({ title, body, action, link }) {
+    const section = document.createElement("div");
+    section.className = "tm-inbox-alert-section";
+    const heading = document.createElement("strong");
+    heading.textContent = title;
+    const text = document.createElement("p");
+    text.textContent = body;
+    section.append(heading, text);
+    if (action === "save-token") {
+      section.append(alertButton("Save a token", "btn btn-sm btn-primary", saveTokenAndRefilter));
+    }
+    if (link) {
+      const anchor = document.createElement("a");
+      anchor.className = "btn btn-sm";
+      anchor.href = link.href;
+      anchor.target = "_blank";
+      anchor.rel = "noopener noreferrer";
+      anchor.textContent = link.label;
+      section.append(anchor);
+    }
+    return section;
+  }
+
+  // Shows every active problem in one box at the top of the inbox. Rebuilds only when the set of
+  // problems changes, because the page's MutationObserver calls this on every DOM change.
+  function renderAlert() {
+    const sections = activeAlertSections();
+    const key = sections.map((section) => section.signature).join("|");
+    const existing = document.getElementById(ALERT_ID);
+    if (key === renderedAlertKey && Boolean(existing) === Boolean(key)) return;
+    renderedAlertKey = key;
+    existing?.remove();
+    if (!sections.length) return;
+
+    const alert = document.createElement("div");
+    alert.id = ALERT_ID;
+    alert.setAttribute("role", "alert");
+    const heading = document.createElement("div");
+    heading.className = "tm-inbox-alert-heading";
+    heading.textContent = "Noise-Free Inbox isn't fully working";
+    alert.append(heading, ...sections.map(alertSectionElement));
+    const footer = document.createElement("div");
+    footer.className = "tm-inbox-alert-footer";
+    footer.append(alertButton("Dismiss for a day", "btn btn-sm", () => snoozeAlertSections(sections)));
+    alert.append(footer);
+    document.body.append(alert);
+  }
+
   function showMissingTokenStatus() {
+    setAlertSections("checks", []);
+    setAlertSections("token", [
+      tokenRejected
+        ? { signature: "token:rejected", ...checkFailureText("token") }
+        : {
+            signature: "token:missing",
+            title: "Save a GitHub token to start filtering",
+            body: "The script is installed but needs a token to read PR history. Until you save one, it doesn't dismiss anything.",
+            action: "save-token",
+          },
+    ]);
     const el = filterStatusElement();
     if (el.querySelector("button")) return;
     el.textContent = "Inbox filter idle: no GitHub token. ";
@@ -660,11 +872,15 @@
       .filter(Boolean);
   }
 
-  function dismissInboxRow(row) {
-    if (!row || row.getAttribute(FILTERED_ATTR)) return;
+  // Resolves false when GitHub didn't mark the row done. The row is shown again so a notification
+  // never disappears from view while still being in the inbox.
+  async function dismissInboxRow(row) {
+    if (!row || row.getAttribute(FILTERED_ATTR)) return true;
     row.setAttribute(FILTERED_ATTR, "1");
     row.hidden = true;
-    markNotificationDone(row);
+    if (await markNotificationDone(row)) return true;
+    row.hidden = false;
+    return false;
   }
 
   async function filterInboxBaseBranchUpdates() {
@@ -696,8 +912,11 @@
         candidates.push(item);
       }
 
-      let dismissed = 0;
       let kept = 0;
+      let checked = 0;
+      let fatal = false;
+      const failures = [];
+      const archives = [];
       for (const item of candidates) {
         if (!filterVerdicts.has(item.key)) showRowSpinner(item.row);
       }
@@ -708,11 +927,17 @@
           continue;
         }
         if (filterVerdicts.get(item.key) === "noise") {
-          dismissInboxRow(item.row);
-          dismissed += 1;
+          archives.push(dismissInboxRow(item.row));
+          continue;
+        }
+        if (fatal) {
+          filterVerdicts.set(item.key, "keep");
+          clearRowSpinner(item.row);
+          kept += 1;
           continue;
         }
 
+        checked += 1;
         try {
           const result = await inspectPullNotification(item.pr, token);
           filterVerdicts.set(item.key, result.noise ? "noise" : "keep");
@@ -722,23 +947,54 @@
             kept += 1;
             continue;
           }
-          dismissInboxRow(item.row);
-          dismissed += 1;
+          archives.push(dismissInboxRow(item.row));
         } catch (error) {
           console.warn(LOG, "inbox filter failed", item.key, error);
+          const kind = error?.kind || "other";
+          failures.push({ pr: item.pr, kind, message: shortError(error) });
+          if (kind === "token") tokenRejected = true;
+          fatal = FATAL_ERROR_KINDS.has(kind);
           filterVerdicts.set(item.key, "keep");
           clearRowSpinner(item.row);
           kept += 1;
         }
       }
 
+      const archiveFailures = (await Promise.all(archives)).filter((ok) => !ok).length;
+      const dismissed = archives.length - archiveFailures;
+      kept += archiveFailures;
       const summary = `Inbox filter: dismissed ${dismissed}, kept ${kept}`;
-      console.info(LOG, summary);
+      console.info(LOG, summary, { failures: failures.length, archiveFailures });
       setFilterStatus(summary);
+      setAlertSections("token", []);
+      if (checked) setAlertSections("checks", checkFailureSections(failures));
+      if (archives.length) {
+        setAlertSections(
+          "archive",
+          archiveFailures
+            ? [
+                {
+                  signature: "archive",
+                  title: `${plural(archiveFailures, "notification")} couldn't be marked done`,
+                  body: "They're back in your list. If this keeps happening, GitHub may have changed its inbox page.",
+                  link: REPORT_LINK,
+                },
+              ]
+            : []
+        );
+      }
       filterRan = true;
     } catch (error) {
       console.warn(LOG, "inbox filter skipped", error);
       setFilterStatus(`Inbox filter error: ${shortError(error)}`);
+      setAlertSections("checks", [
+        {
+          signature: "checks:stopped",
+          title: "The inbox filter stopped",
+          body: `${shortError(error)}. Nothing else on this page was dismissed. The browser console has details.`,
+          link: REPORT_LINK,
+        },
+      ]);
     } finally {
       filterInFlight = false;
     }
@@ -757,6 +1013,9 @@
     filterInFlight = false;
     filterVerdicts.clear();
     previousVisibleKeys = new Set();
+    if (!alertSections.size) return;
+    alertSections.clear();
+    renderAlert();
   }
 
   function scheduleInboxFilter() {
@@ -775,6 +1034,7 @@
       resetInboxFilterState();
       return;
     }
+    if (alertSections.size) renderAlert();
     scheduleInboxFilter();
   }
 
