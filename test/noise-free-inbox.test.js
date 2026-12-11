@@ -160,12 +160,17 @@ function graphqlResponder({ main, child }) {
   };
 }
 
-// A compare API response: the PR's diff (one file, identified by its blob sha) and its commits,
+// A compare API response: the PR's diff (fileCount files sharing one blob sha) and its commits,
 // each given as [oid, message, parentCount].
-const pullDiff = (fileSha, commits) => ({
+const pullDiff = (fileSha, commits, { fileCount = 1 } = {}) => ({
   ahead_by: commits.length,
   total_commits: commits.length,
-  files: [{ filename: "app.ex", sha: fileSha, additions: 3, deletions: 1 }],
+  files: Array.from({ length: fileCount }, (_, index) => ({
+    filename: index ? `lib/file_${index}.ex` : "app.ex",
+    sha: fileSha,
+    additions: 3,
+    deletions: 1,
+  })),
   commits: commits.map(([sha, message, parents = 1]) => ({
     sha,
     commit: { message },
@@ -320,6 +325,15 @@ test("keeps a force push that rewrote an earlier commit but kept the last one", 
   const diffs = {
     "main...b1": pullDiff("f1", [["b0", "Start widget"], ["b1", "Update README"]]),
     "main...a1": pullDiff("f2", [["a0", "Start widget"], ["a1", "Update README"]]),
+  };
+  assert.equal(await verdict(compareResponder(diffs, main)), false);
+});
+
+test("keeps a force push when GitHub capped the list of changed files", async () => {
+  const main = activity({ timeline: [forcePush("b1", "a1")], headRefOid: "a1" });
+  const diffs = {
+    "main...b1": pullDiff("f1", [["b1", "Rename modules"]], { fileCount: 300 }),
+    "main...a1": pullDiff("f1", [["a1", "Rename modules"]], { fileCount: 300 }),
   };
   assert.equal(await verdict(compareResponder(diffs, main)), false);
 });

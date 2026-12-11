@@ -164,6 +164,8 @@
     }
   `;
   const MAX_CHILD_PULLS = 10;
+  // GitHub's compare API lists at most this many changed files and silently drops the rest.
+  const COMPARE_FILE_LIMIT = 300;
   // On a PR you have not reviewed, activity within this long of the newest item counts as one burst.
   const LATEST_CLUSTER_MS = 20 * 60 * 1000;
   const LOG = "[noise-free-inbox]";
@@ -517,7 +519,8 @@
 
   // The PR's own changes as of `head`: the diff from where `head` branched off the base branch, and
   // the commits on `head` that the base branch doesn't have. Changes the base branch brought in
-  // through a merge or rebase are left out. `complete` is false when GitHub truncated the commit list.
+  // through a merge or rebase are left out. filesComplete and commitsComplete are false when GitHub
+  // truncated that list, so two different diffs could look the same.
   async function pullDiffAt(pr, token, baseRefName, head) {
     const payload = await apiOk(
       "GET",
@@ -534,8 +537,9 @@
     }));
     return {
       fingerprint: `${payload.ahead_by ?? files.length}:${files.join("|")}`,
+      filesComplete: files.length < COMPARE_FILE_LIMIT,
       commits,
-      complete: commits.length >= (payload.total_commits ?? commits.length),
+      commitsComplete: commits.length >= (payload.total_commits ?? commits.length),
     };
   }
 
@@ -551,10 +555,11 @@
       pullDiffAt(pr, token, baseRefName, referenceOid),
       pullDiffAt(pr, token, baseRefName, headRefOid),
     ]);
-    const sameDiff = before.fingerprint === after.fingerprint;
+    const sameDiff =
+      before.filesComplete && after.filesComplete && before.fingerprint === after.fingerprint;
     console.info(LOG, "code compare", prKey(pr), { sameDiff, reference: referenceOid, head: headRefOid });
     if (sameDiff) return true;
-    if (!before.complete || !after.complete) return false;
+    if (!before.commitsComplete || !after.commitsComplete) return false;
     if (!after.commits.some((commit) => commit.oid === referenceOid)) return false;
 
     const seen = new Set(before.commits.map((commit) => commit.oid));
