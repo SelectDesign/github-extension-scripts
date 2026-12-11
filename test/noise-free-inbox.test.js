@@ -588,6 +588,25 @@ test("keeps a merged PR when the timeline page may have cut off comments after t
   assert.equal(await verdict(mergedPull({ timeline, truncated: true })), false);
 });
 
+test("keeps a review after the merge with more inline comments than were read", async () => {
+  const longReview = {
+    __typename: "PullRequestReview",
+    createdAt: AFTER_CLOSE,
+    state: "COMMENTED",
+    body: "",
+    author: { __typename: "User", login: "teammate" },
+    comments: {
+      totalCount: 31,
+      nodes: Array.from({ length: 30 }, () => ({
+        createdAt: AFTER_CLOSE,
+        body: "Nit",
+        author: { __typename: "User", login: "teammate" },
+      })),
+    },
+  };
+  assert.equal(await verdict(mergedPull({ timeline: [longReview] })), false);
+});
+
 test("ignores comments from before the merge", async () => {
   const timeline = [comment("teammate", "@reviewer please look", { at: AFTER_REVIEW })];
   assert.equal(await verdict(mergedPull({ timeline })), true);

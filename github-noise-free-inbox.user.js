@@ -125,7 +125,10 @@
                 state
                 body
                 author { __typename login }
-                comments(first: 30) { nodes { createdAt publishedAt body author { __typename login } } }
+                comments(first: 30) {
+                  totalCount
+                  nodes { createdAt publishedAt body author { __typename login } }
+                }
               }
               ... on ReadyForReviewEvent { createdAt }
               ... on MergedEvent { createdAt }
@@ -634,11 +637,20 @@
   // two exceptions: a comment that @-mentions you, and a comment from a person on a PR you wrote.
   // Bot comments, like deploy notices, never count. Comments posted before your own latest comment
   // after closing count as seen. Team mentions are not detected, because reading the viewer's teams
-  // needs an org permission the token does not have.
+  // needs an org permission the token does not have. A review posted after closing with more inline
+  // comments than the query returns always needs attention, since the unread ones could mention you.
   function finishedPullNeedsAttention(pull, nodes, login) {
     if (!login) return true;
     const ownPr = pull.author?.login === login;
     const closedAt = Date.parse(pull.closedAt || "") || 0;
+    const reviewCutOff = nodes.some(
+      (node) =>
+        node.__typename === "PullRequestReview" &&
+        node.author?.login !== login &&
+        nodeTime(node) > closedAt &&
+        (node.comments?.totalCount ?? 0) > (node.comments?.nodes?.length ?? 0)
+    );
+    if (reviewCutOff) return true;
     const comments = discussionComments(nodes).filter((comment) => comment.at > closedAt);
     const repliedAt = Math.max(
       0,
