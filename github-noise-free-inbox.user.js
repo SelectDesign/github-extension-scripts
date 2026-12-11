@@ -233,7 +233,9 @@
   let filterQueued = false;
   let filterInFlight = false;
   let filterRan = false;
-  const filterVerdicts = new Map();
+  // PRs checked and kept while their row stays on the page. Dismissed PRs are not remembered, so a
+  // notification that comes back with new activity is checked again instead of dismissed unseen.
+  const keptKeys = new Set();
   let previousVisibleKeys = new Set();
   // Alert sections by source: "token" (none saved), "checks" (PR checks that failed), and "archive"
   // (Done requests GitHub refused). Each source replaces its own sections after every run.
@@ -950,9 +952,7 @@
       const rows = notificationPrRows();
       const visibleKeys = new Set(rows.map((item) => item.key));
       for (const key of visibleKeys) {
-        if (!previousVisibleKeys.has(key) && filterVerdicts.get(key) === "keep") {
-          filterVerdicts.delete(key);
-        }
+        if (!previousVisibleKeys.has(key)) keptKeys.delete(key);
       }
       previousVisibleKeys = visibleKeys;
       const candidates = [];
@@ -970,20 +970,16 @@
       const failures = [];
       const archives = [];
       for (const item of candidates) {
-        if (!filterVerdicts.has(item.key)) showRowSpinner(item.row);
+        if (!keptKeys.has(item.key)) showRowSpinner(item.row);
       }
       for (const item of candidates) {
-        if (filterVerdicts.get(item.key) === "keep") {
+        if (keptKeys.has(item.key)) {
           clearRowSpinner(item.row);
           kept += 1;
           continue;
         }
-        if (filterVerdicts.get(item.key) === "noise") {
-          archives.push(dismissInboxRow(item.row));
-          continue;
-        }
         if (fatal) {
-          filterVerdicts.set(item.key, "keep");
+          keptKeys.add(item.key);
           clearRowSpinner(item.row);
           kept += 1;
           continue;
@@ -992,9 +988,9 @@
         checked += 1;
         try {
           const result = await inspectPullNotification(item.pr, token);
-          filterVerdicts.set(item.key, result.noise ? "noise" : "keep");
           console.info(LOG, item.key, result);
           if (!result.noise) {
+            keptKeys.add(item.key);
             clearRowSpinner(item.row);
             kept += 1;
             continue;
@@ -1006,7 +1002,7 @@
           failures.push({ pr: item.pr, kind, message: shortError(error) });
           if (kind === "token") tokenRejected = true;
           fatal = FATAL_ERROR_KINDS.has(kind);
-          filterVerdicts.set(item.key, "keep");
+          keptKeys.add(item.key);
           clearRowSpinner(item.row);
           kept += 1;
         }
@@ -1053,17 +1049,16 @@
   }
 
   function hasUncheckedInboxRows() {
-    return notificationPrRows().some((item) => {
-      if (!previousVisibleKeys.has(item.key) && filterVerdicts.get(item.key) === "keep") return true;
-      return !filterVerdicts.has(item.key);
-    });
+    return notificationPrRows().some(
+      (item) => !previousVisibleKeys.has(item.key) || !keptKeys.has(item.key)
+    );
   }
 
   function resetInboxFilterState() {
     filterRan = false;
     filterQueued = false;
     filterInFlight = false;
-    filterVerdicts.clear();
+    keptKeys.clear();
     previousVisibleKeys = new Set();
     if (!alertSections.size) return;
     alertSections.clear();
