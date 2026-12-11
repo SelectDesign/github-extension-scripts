@@ -13,3 +13,5 @@ earlier copy by hand, delete it from the Tampermonkey dashboard first so you don
 - Works with a read-only fine-grained token: Pull requests Read and Contents Read.
 - Dismisses notifications whose only new activity is sub-PRs you already approved being merged into
   the PR's branch.
+- Keeps notifications on merged or closed PRs when someone @-mentions you afterwards, or when a person
+  comments on your own PR after it closes. Earlier versions dismissed every merged or closed PR.

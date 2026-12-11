@@ -13,7 +13,7 @@ const vm = require("node:vm");
 
 const SCRIPT_PATH = path.join(__dirname, "..", "github-noise-free-inbox.user.js");
 const EXPORTED = [
-  "inspectPullForBranchUpdate",
+  "inspectPullNotification",
   "isMergeFromOtherBranchMessage",
   "referencedPullNumber",
   "viewerApprovedFinalHead",
@@ -149,7 +149,7 @@ function graphqlResponder({ main, child }) {
 
 async function verdict(responder) {
   const script = loadScript(responder);
-  const result = await script.inspectPullForBranchUpdate(PR, "token");
+  const result = await script.inspectPullNotification(PR, "token");
   return result.noise;
 }
 
@@ -288,5 +288,77 @@ test("keeps a force push that changed the PR's diff", async () => {
 test("rejects when GitHub refuses the PR query, so the caller keeps the notification", async () => {
   const main = { data: null, errors: [{ message: "Resource not accessible by personal access token" }] };
   const script = loadScript(graphqlResponder({ main }));
-  await assert.rejects(script.inspectPullForBranchUpdate(PR, "token"), /Resource not accessible/);
+  await assert.rejects(script.inspectPullNotification(PR, "token"), /Resource not accessible/);
+});
+
+const CLOSED_AT = "2026-01-03T00:00:00Z";
+const AFTER_CLOSE = "2026-01-04T00:00:00Z";
+const LATER = "2026-01-05T00:00:00Z";
+
+const comment = (login, body, { at = AFTER_CLOSE, type = "User" } = {}) => ({
+  __typename: "IssueComment",
+  createdAt: at,
+  body,
+  author: { __typename: type, login },
+});
+
+function mergedPull({ author = "author", timeline = [] } = {}) {
+  const main = activity({ author, timeline });
+  Object.assign(main.data.repository.pullRequest, { state: "MERGED", closedAt: CLOSED_AT });
+  return graphqlResponder({ main });
+}
+
+test("dismisses a merged PR with no comments after the merge", async () => {
+  assert.equal(await verdict(mergedPull()), true);
+});
+
+test("dismisses a comment after the merge that doesn't mention me on a PR I reviewed", async () => {
+  assert.equal(await verdict(mergedPull({ timeline: [comment("teammate", "Thanks all")] })), true);
+});
+
+test("keeps a comment after the merge that mentions me", async () => {
+  const timeline = [comment("teammate", "@reviewer did this break staging?")];
+  assert.equal(await verdict(mergedPull({ timeline })), false);
+});
+
+test("ignores mentions that only start with my login", async () => {
+  const timeline = [comment("teammate", "cc @reviewer-two and reviewer@example.com")];
+  assert.equal(await verdict(mergedPull({ timeline })), true);
+});
+
+test("keeps an inline review comment after the merge that mentions me", async () => {
+  const reply = {
+    __typename: "PullRequestReview",
+    createdAt: AFTER_CLOSE,
+    state: "COMMENTED",
+    body: "",
+    author: { __typename: "User", login: "teammate" },
+    comments: {
+      nodes: [{ createdAt: AFTER_CLOSE, body: "@Reviewer is this right?", author: { __typename: "User", login: "teammate" } }],
+    },
+  };
+  assert.equal(await verdict(mergedPull({ timeline: [reply] })), false);
+});
+
+test("ignores comments from before the merge", async () => {
+  const timeline = [comment("teammate", "@reviewer please look", { at: AFTER_REVIEW })];
+  assert.equal(await verdict(mergedPull({ timeline })), true);
+});
+
+test("keeps any comment from a person after my own PR merged", async () => {
+  const timeline = [comment("teammate", "This caused a regression")];
+  assert.equal(await verdict(mergedPull({ author: VIEWER, timeline })), false);
+});
+
+test("dismisses a bot comment after my own PR merged", async () => {
+  const timeline = [comment("deploy-bot", "Deployed to production", { type: "Bot" })];
+  assert.equal(await verdict(mergedPull({ author: VIEWER, timeline })), true);
+});
+
+test("dismisses comments I already replied to after the merge", async () => {
+  const timeline = [
+    comment("teammate", "@reviewer did this break staging?"),
+    comment(VIEWER, "No, unrelated", { at: LATER }),
+  ];
+  assert.equal(await verdict(mergedPull({ timeline })), true);
 });

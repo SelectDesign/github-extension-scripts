@@ -18,7 +18,10 @@ dismissed and kept.
 
 It dismisses a notification when the only new activity is:
 
-- **The PR was merged or closed.**
+- **The PR was merged or closed**, and nobody needs you since. The notification stays when, after
+  the PR closed, someone @-mentioned you, or a person commented on a PR you wrote. Bot comments,
+  like deploy notices, don't count. If you replied after the PR closed, comments before your reply
+  count as seen.
 - **Another branch was merged into the PR branch**, like `Merge branch 'main' into my-feature`.
 - **A force push that only rebased the PR.** The PR's own diff is identical before and after.
 - **Sub-PRs you already approved were merged into this PR's branch.** For example, a feature branch
@@ -85,8 +88,9 @@ The token can't approve, merge, push, comment, or change anything.
 ### Known limitations
 
 - **Only the current page.** Rows on later pages are checked when you page to them.
-- **Comments after a merge are hidden.** Notifications on merged or closed PRs are dismissed, even if
-  someone commented after the merge.
+- **Team mentions after a merge don't count.** On a merged PR you didn't write, a comment that
+  mentions a team you're on (like `@SelectDesign/backend`) is dismissed. Seeing your teams would need
+  an org permission the token doesn't have.
 - **Rebase merges aren't recognized as sub-PRs.** GitHub doesn't put the PR number in rebased
   commits, so they count as new commits and the notification stays.
 - **One org per token.** Notifications from other orgs or personal repos always stay.

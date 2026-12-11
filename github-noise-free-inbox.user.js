@@ -22,7 +22,8 @@
 // Cleans up /notifications by marking PR threads done when nothing in them changes what you'd do.
 // Rules, applied to the PR activity since your last review (or to the newest burst of activity
 // when you have not reviewed the PR):
-// - Merged and closed PRs are hidden and marked done.
+// - Merged and closed PRs are marked done, unless after closing someone @-mentioned you, or a person
+//   (not a bot) commented on a PR you wrote. Replying after closing counts as having seen them.
 // - Merges of another branch into the PR branch ("Merge branch 'main' into …") are ignored.
 // - Force pushes are ignored when the PR's own diff is identical before and after (a rebase).
 // - Commits from sub-PRs merged into this PR's head branch are ignored when you approved the sub-PR
@@ -41,7 +42,6 @@
 
   const TOKEN_KEY = "githubToken";
   const FILTERED_ATTR = "data-tm-base-update";
-  const MERGED_ATTR = "data-tm-merged-pr";
   const FILTER_STATUS_ID = "tm-inbox-filter-status";
   const ROW_SPINNER_CLASS = "tm-inbox-filter-spinner";
   // The only PR activity types the filter weighs. Labels, mentions, review requests, project moves,
@@ -67,6 +67,8 @@
       repository(owner: $owner, name: $name) {
         pullRequest(number: $number) {
           author { login }
+          state
+          closedAt
           headRefName
           reviews(last: 50) {
             nodes {
@@ -98,8 +100,14 @@
                   parents(first: 1) { nodes { oid } }
                 }
               }
-              ... on IssueComment { createdAt }
-              ... on PullRequestReview { createdAt state author { login } }
+              ... on IssueComment { createdAt body author { __typename login } }
+              ... on PullRequestReview {
+                createdAt
+                state
+                body
+                author { __typename login }
+                comments(first: 30) { nodes { createdAt body author { __typename login } } }
+              }
               ... on ReadyForReviewEvent { createdAt }
               ... on MergedEvent { createdAt }
               ... on ClosedEvent { createdAt }
@@ -160,10 +168,6 @@
     }
     @keyframes tm-inbox-spin {
       to { transform: rotate(360deg); }
-    }
-    li.notifications-list-item:has(.octicon-git-merge),
-    li.notifications-list-item:has(.octicon-git-pull-request-closed) {
-      display: none !important;
     }
   `);
 
@@ -492,6 +496,50 @@
     return true;
   }
 
+  // Conversation comments, review summaries, and inline review comments, in one list.
+  function discussionComments(nodes) {
+    const comments = [];
+    const add = (comment) => {
+      const at = Date.parse(comment?.createdAt || "") || 0;
+      if (at) comments.push({ at, body: String(comment.body || ""), author: comment.author });
+    };
+    for (const node of nodes) {
+      if (node.__typename === "IssueComment") add(node);
+      if (node.__typename !== "PullRequestReview") continue;
+      if (node.body) add(node);
+      for (const comment of node.comments?.nodes || []) add(comment);
+    }
+    return comments;
+  }
+
+  function mentionsLogin(body, login) {
+    return new RegExp(`(^|[^\\w@/-])@${login}(?![\\w-])`, "i").test(body);
+  }
+
+  // A merged or closed PR needs nothing from you, and neither does discussion after it closed, with
+  // two exceptions: a comment that @-mentions you, and a comment from a person on a PR you wrote.
+  // Bot comments, like deploy notices, never count. Comments posted before your own latest comment
+  // after closing count as seen. Team mentions are not detected, because reading the viewer's teams
+  // needs an org permission the token does not have.
+  function finishedPullNeedsAttention(pull, nodes, login) {
+    if (!login) return true;
+    const ownPr = pull.author?.login === login;
+    const closedAt = Date.parse(pull.closedAt || "") || 0;
+    const comments = discussionComments(nodes).filter((comment) => comment.at > closedAt);
+    const repliedAt = Math.max(
+      0,
+      ...comments.filter((comment) => comment.author?.login === login).map((comment) => comment.at)
+    );
+    return comments.some(
+      (comment) =>
+        comment.at > repliedAt &&
+        comment.author?.login &&
+        comment.author.login !== login &&
+        comment.author.__typename !== "Bot" &&
+        (ownPr || mentionsLogin(comment.body, login))
+    );
+  }
+
   function latestClusterNodes(nodes) {
     const dated = meaningfulNodesSince(nodes, 0).filter((node) => nodeTime(node));
     if (!dated.length) return [];
@@ -537,7 +585,7 @@
     el.append(button);
   }
 
-  async function inspectPullForBranchUpdate(pr, token) {
+  async function inspectPullNotification(pr, token) {
     const data = await graphql(token, ACTIVITY_QUERY, {
       owner: pr.owner,
       name: pr.repo,
@@ -548,6 +596,12 @@
 
     const login = data.viewer?.login;
     const nodes = (pull.timelineItems?.nodes || []).filter(Boolean);
+    if (pull.state && pull.state !== "OPEN") {
+      return {
+        noise: !finishedPullNeedsAttention(pull, nodes, login),
+        detail: pull.state.toLowerCase(),
+      };
+    }
     const latestReviewAt = Math.max(
       0,
       ...(pull.reviews?.nodes || [])
@@ -585,7 +639,7 @@
     if (!host) return;
     const spinner = document.createElement("span");
     spinner.className = ROW_SPINNER_CLASS;
-    spinner.setAttribute("aria-label", "Checking whether this notification is only a branch merge");
+    spinner.setAttribute("aria-label", "Checking whether this notification needs you");
     spinner.title = "Checking…";
     host.append(spinner);
   }
@@ -594,14 +648,10 @@
     row?.querySelector(`.${ROW_SPINNER_CLASS}`)?.remove();
   }
 
-  function isFinishedNotificationRow(row) {
-    return Boolean(row?.querySelector(".octicon-git-merge, .octicon-git-pull-request-closed"));
-  }
-
   function notificationPrRows() {
     return [...document.querySelectorAll("li.notifications-list-item")]
       .map((row) => {
-        if (row.hidden || row.getAttribute(FILTERED_ATTR) || isFinishedNotificationRow(row)) return null;
+        if (row.hidden || row.getAttribute(FILTERED_ATTR)) return null;
         const link = row.querySelector("a.notification-list-item-link");
         const pr = parsePrFromHref(link?.getAttribute("href"));
         if (!pr) return null;
@@ -664,7 +714,7 @@
         }
 
         try {
-          const result = await inspectPullForBranchUpdate(item.pr, token);
+          const result = await inspectPullNotification(item.pr, token);
           filterVerdicts.set(item.key, result.noise ? "noise" : "keep");
           console.info(LOG, item.key, result);
           if (!result.noise) {
@@ -720,21 +770,11 @@
     }, 300);
   }
 
-  function dismissFinishedNotificationRows() {
-    const rows = document.querySelectorAll("li.notifications-list-item");
-    for (const row of rows) {
-      if (row.getAttribute(MERGED_ATTR) || !isFinishedNotificationRow(row)) continue;
-      row.setAttribute(MERGED_ATTR, "1");
-      markNotificationDone(row);
-    }
-  }
-
   function mount() {
     if (!onNotificationsPage()) {
       resetInboxFilterState();
       return;
     }
-    dismissFinishedNotificationRows();
     scheduleInboxFilter();
   }
 
