@@ -33,7 +33,8 @@
 // - Approvals by others are ignored on PRs you reviewed but did not author. On your own PRs they
 //   stay, because you want to know when you can merge.
 // - Labels, mentions, review requests, and similar bookkeeping events are ignored.
-// Anything else keeps the notification. A status line above the list reports what was dismissed.
+// Anything else keeps the notification. So does a PR with more activity in the window than one
+// query returns (the last 40 timeline items). A status line above the list reports what was dismissed.
 // Problems that stop the script from working (no token, a rejected token, PR checks that failed,
 // Done requests GitHub refused) show in an alert box over the inbox. The user can dismiss each
 // problem for a day.
@@ -100,6 +101,7 @@
             }
           }
           timelineItems(last: 40, itemTypes: [${TIMELINE_ITEM_TYPES.join(", ")}]) {
+            pageInfo { hasPreviousPage }
             nodes {
               __typename
               ... on PullRequestCommit {
@@ -162,6 +164,8 @@
     }
   `;
   const MAX_CHILD_PULLS = 10;
+  // On a PR you have not reviewed, activity within this long of the newest item counts as one burst.
+  const LATEST_CLUSTER_MS = 20 * 60 * 1000;
   const LOG = "[noise-free-inbox]";
   GM_addStyle(`
     .${ROW_SPINNER_CLASS} {
@@ -630,11 +634,24 @@
     );
   }
 
+  function latestClusterStart(nodes) {
+    const times = nodes.map(nodeTime).filter(Boolean);
+    return times.length ? Math.max(...times) - LATEST_CLUSTER_MS : 0;
+  }
+
   function latestClusterNodes(nodes) {
-    const dated = meaningfulNodesSince(nodes, 0).filter((node) => nodeTime(node));
-    if (!dated.length) return [];
-    const newest = Math.max(...dated.map(nodeTime));
-    return dated.filter((node) => newest - nodeTime(node) <= 20 * 60 * 1000);
+    const start = latestClusterStart(nodes);
+    return start ? nodes.filter((node) => nodeTime(node) >= start) : [];
+  }
+
+  // True when the query's page of timeline items may have left out activity after sinceMs. Commit
+  // dates are ignored when the page has anything else, because a commit can be dated long before it
+  // was pushed.
+  function timelineMayBeIncomplete(pull, nodes, sinceMs) {
+    if (!pull.timelineItems?.pageInfo?.hasPreviousPage) return false;
+    const events = nodes.filter((node) => node.__typename !== "PullRequestCommit");
+    const times = (events.length ? events : nodes).map(nodeTime).filter(Boolean);
+    return !times.length || Math.min(...times) > sinceMs;
   }
 
   function filterStatusElement() {
@@ -834,6 +851,8 @@
     const login = data.viewer?.login;
     const nodes = (pull.timelineItems?.nodes || []).filter(Boolean);
     if (pull.state && pull.state !== "OPEN") {
+      const closedAt = Date.parse(pull.closedAt || "") || 0;
+      if (timelineMayBeIncomplete(pull, nodes, closedAt)) return { noise: false, detail: "timeline-truncated" };
       return {
         noise: !finishedPullNeedsAttention(pull, nodes, login),
         detail: pull.state.toLowerCase(),
@@ -847,6 +866,9 @@
         null
       );
     const latestReviewAt = Date.parse(latestReview?.submittedAt) || 0;
+    if (timelineMayBeIncomplete(pull, nodes, latestReviewAt || latestClusterStart(nodes))) {
+      return { noise: false, detail: "timeline-truncated" };
+    }
 
     const window = latestReviewAt ? meaningfulNodesSince(nodes, latestReviewAt) : latestClusterNodes(nodes);
     const noise = await isBranchUpdateOnly(pr, token, window, {

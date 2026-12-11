@@ -103,7 +103,14 @@ const reviewNode = (state, login, at = AFTER_REVIEW, { draftedAt = at } = {}) =>
   author: { login },
 });
 
-function activity({ author = "author", reviews = [review("APPROVED")], timeline = [], headRefOid = "head" } = {}) {
+// truncated: GitHub has older timeline items than the ones returned.
+function activity({
+  author = "author",
+  reviews = [review("APPROVED")],
+  timeline = [],
+  headRefOid = "head",
+  truncated = false,
+} = {}) {
   return {
     data: {
       viewer: { login: VIEWER },
@@ -114,7 +121,7 @@ function activity({ author = "author", reviews = [review("APPROVED")], timeline 
           headRefName: "feature",
           headRefOid,
           reviews: { nodes: reviews },
-          timelineItems: { nodes: timeline },
+          timelineItems: { nodes: timeline, pageInfo: { hasPreviousPage: truncated } },
         },
       },
     },
@@ -397,6 +404,21 @@ test("dismisses a sub-PR I approved, judged from the commit I reviewed", async (
   assert.equal(await verdict(respond), true);
 });
 
+test("keeps a notification when the timeline page may have cut off activity after my review", async () => {
+  const timeline = [reviewNode("APPROVED", "teammate"), commitNode("m1", BASE_MERGE, { parents: 2 })];
+  const main = activity({ timeline, truncated: true });
+  assert.equal(await verdict(graphqlResponder({ main })), false);
+});
+
+test("dismisses when a truncated timeline page still reaches back past my review", async () => {
+  const timeline = [
+    { __typename: "IssueComment", createdAt: "2025-12-31T00:00:00Z" },
+    commitNode("m1", BASE_MERGE, { parents: 2 }),
+  ];
+  const main = activity({ timeline, truncated: true });
+  assert.equal(await verdict(graphqlResponder({ main })), true);
+});
+
 test("rejects when GitHub refuses the PR query, so the caller keeps the notification", async () => {
   const main = { data: null, errors: [{ message: "Resource not accessible by personal access token" }] };
   const script = loadScript(graphqlResponder({ main }));
@@ -457,8 +479,8 @@ const comment = (login, body, { at = AFTER_CLOSE, type = "User" } = {}) => ({
   author: { __typename: type, login },
 });
 
-function mergedPull({ author = "author", timeline = [] } = {}) {
-  const main = activity({ author, timeline });
+function mergedPull({ author = "author", timeline = [], truncated = false } = {}) {
+  const main = activity({ author, timeline, truncated });
   Object.assign(main.data.repository.pullRequest, { state: "MERGED", closedAt: CLOSED_AT });
   return graphqlResponder({ main });
 }
@@ -506,6 +528,11 @@ test("keeps a review drafted before the merge that mentions me and was submitted
     comments: { nodes: [] },
   };
   assert.equal(await verdict(mergedPull({ timeline: [reply] })), false);
+});
+
+test("keeps a merged PR when the timeline page may have cut off comments after the merge", async () => {
+  const timeline = [comment("teammate", "Thanks all")];
+  assert.equal(await verdict(mergedPull({ timeline, truncated: true })), false);
 });
 
 test("ignores comments from before the merge", async () => {
