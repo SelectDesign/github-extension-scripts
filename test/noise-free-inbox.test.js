@@ -39,14 +39,15 @@ function scriptSourceWithExports() {
 }
 
 // respond(method, url, body) returns the fake GitHub response payload, or { status, payload }.
-function loadScript(respond = () => ({})) {
+// store holds Tampermonkey's saved values, so a test can check what the script saved or deleted.
+function loadScript(respond = () => ({}), store = new Map()) {
   const context = {
     console: { info() {}, warn() {}, debug() {}, error() {} },
     GM_info: { script: { version: "test" } },
     GM_addStyle() {},
-    GM_getValue: () => "",
-    GM_setValue() {},
-    GM_deleteValue() {},
+    GM_getValue: (key, fallback = "") => (store.has(key) ? store.get(key) : fallback),
+    GM_setValue: (key, value) => store.set(key, value),
+    GM_deleteValue: (key) => store.delete(key),
     GM_registerMenuCommand() {},
     GM_xmlhttpRequest(request) {
       setImmediate(() => {
@@ -431,6 +432,20 @@ test("rejects when GitHub refuses the PR query, so the caller keeps the notifica
 test("labels a rejected token so the alert can ask for a new one", async () => {
   const script = loadScript(() => ({ status: 401, payload: { message: "Bad credentials" } }));
   await assert.rejects(script.inspectPullNotification(PR, "token"), { kind: "token" });
+});
+
+test("deletes the saved token when GitHub rejects it", async () => {
+  const store = new Map([["githubToken", "old-token"]]);
+  const script = loadScript(() => ({ status: 401, payload: { message: "Bad credentials" } }), store);
+  await assert.rejects(script.inspectPullNotification(PR, "old-token"), { kind: "token" });
+  assert.equal(store.has("githubToken"), false);
+});
+
+test("keeps a replacement token saved while a request with the old token was in flight", async () => {
+  const store = new Map([["githubToken", "new-token"]]);
+  const script = loadScript(() => ({ status: 401, payload: { message: "Bad credentials" } }), store);
+  await assert.rejects(script.inspectPullNotification(PR, "old-token"), { kind: "token" });
+  assert.equal(store.get("githubToken"), "new-token");
 });
 
 test("groups failed checks into one alert section per kind, naming the repos", () => {

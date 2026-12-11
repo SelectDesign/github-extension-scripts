@@ -232,6 +232,9 @@
   let mountQueued = false;
   let filterQueued = false;
   let filterInFlight = false;
+  // Bumped by resetInboxFilterState. A pass that started under an older generation was superseded
+  // (by a new token or by leaving the inbox) and stops without touching shared state.
+  let filterGeneration = 0;
   let filterRan = false;
   // PRs checked and kept while their row stays on the page. Dismissed PRs are not remembered, so a
   // notification that comes back with new activity is checked again instead of dismissed unseen.
@@ -329,11 +332,15 @@
     });
   }
 
+  // Deletes the saved token only when it is the one GitHub rejected. A slow request made with an old
+  // token must not delete a replacement the user saved while it was in flight.
+  function forgetRejectedToken(token) {
+    if (storedToken() === token) GM_deleteValue(TOKEN_KEY);
+  }
+
   async function apiOk(method, path, token, body) {
     const { status, payload } = await apiRequest(method, path, token, body);
-    if (status === 401) {
-      GM_deleteValue(TOKEN_KEY);
-    }
+    if (status === 401) forgetRejectedToken(token);
     if (status < 200 || status >= 300) {
       throw githubError(status, payload?.message || `GitHub API ${status}`);
     }
@@ -342,7 +349,7 @@
 
   async function graphql(token, query, variables) {
     const { status, payload } = await apiRequest("POST", "/graphql", token, { query, variables });
-    if (status === 401) GM_deleteValue(TOKEN_KEY);
+    if (status === 401) forgetRejectedToken(token);
     if (status < 200 || status >= 300) {
       throw githubError(status, payload?.message || `GitHub API ${status}`);
     }
@@ -946,6 +953,8 @@
       return;
     }
     filterInFlight = true;
+    const generation = filterGeneration;
+    const superseded = () => generation !== filterGeneration;
     if (!filterRan) setFilterStatus("Inbox filter: checking…");
 
     try {
@@ -988,6 +997,7 @@
         checked += 1;
         try {
           const result = await inspectPullNotification(item.pr, token);
+          if (superseded()) return;
           console.info(LOG, item.key, result);
           if (!result.noise) {
             keptKeys.add(item.key);
@@ -997,6 +1007,7 @@
           }
           archives.push(dismissInboxRow(item.row));
         } catch (error) {
+          if (superseded()) return;
           console.warn(LOG, "inbox filter failed", item.key, error);
           const kind = error?.kind || "other";
           failures.push({ pr: item.pr, kind, message: shortError(error) });
@@ -1009,6 +1020,7 @@
       }
 
       const archiveFailures = (await Promise.all(archives)).filter((ok) => !ok).length;
+      if (superseded()) return;
       const dismissed = archives.length - archiveFailures;
       kept += archiveFailures;
       const summary = `Inbox filter: dismissed ${dismissed}, kept ${kept}`;
@@ -1033,6 +1045,7 @@
       }
       filterRan = true;
     } catch (error) {
+      if (superseded()) return;
       console.warn(LOG, "inbox filter skipped", error);
       setFilterStatus(`Inbox filter error: ${shortError(error)}`);
       setAlertSections("checks", [
@@ -1044,7 +1057,7 @@
         },
       ]);
     } finally {
-      filterInFlight = false;
+      if (!superseded()) filterInFlight = false;
     }
   }
 
@@ -1055,6 +1068,7 @@
   }
 
   function resetInboxFilterState() {
+    filterGeneration += 1;
     filterRan = false;
     filterQueued = false;
     filterInFlight = false;
