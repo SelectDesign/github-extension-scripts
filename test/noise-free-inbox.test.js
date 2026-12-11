@@ -94,9 +94,10 @@ const commitNode = (oid, message, { at = AFTER_REVIEW, parents = 1 } = {}) => ({
   },
 });
 
-const reviewNode = (state, login, at = AFTER_REVIEW) => ({
+const reviewNode = (state, login, at = AFTER_REVIEW, { draftedAt = at } = {}) => ({
   __typename: "PullRequestReview",
-  createdAt: at,
+  createdAt: draftedAt,
+  submittedAt: at,
   state,
   author: { login },
 });
@@ -244,6 +245,14 @@ test("dismisses another reviewer's approval on a PR I reviewed but did not autho
   assert.equal(await verdict(graphqlResponder({ main: activity({ timeline }) })), true);
 });
 
+test("keeps a review drafted before mine but submitted after it", async () => {
+  const timeline = [
+    reviewNode("CHANGES_REQUESTED", "teammate", AFTER_REVIEW, { draftedAt: "2025-12-31T00:00:00Z" }),
+    commitNode("m1", "Merge branch 'main' into feature", { parents: 2 }),
+  ];
+  assert.equal(await verdict(graphqlResponder({ main: activity({ timeline }) })), false);
+});
+
 test("keeps another reviewer's approval on my own PR", async () => {
   const main = activity({
     author: VIEWER,
@@ -381,6 +390,19 @@ test("keeps an inline review comment after the merge that mentions me", async ()
     comments: {
       nodes: [{ createdAt: AFTER_CLOSE, body: "@Reviewer is this right?", author: { __typename: "User", login: "teammate" } }],
     },
+  };
+  assert.equal(await verdict(mergedPull({ timeline: [reply] })), false);
+});
+
+test("keeps a review drafted before the merge that mentions me and was submitted after it", async () => {
+  const reply = {
+    __typename: "PullRequestReview",
+    createdAt: AFTER_REVIEW,
+    submittedAt: AFTER_CLOSE,
+    state: "COMMENTED",
+    body: "@reviewer can you double-check this?",
+    author: { __typename: "User", login: "teammate" },
+    comments: { nodes: [] },
   };
   assert.equal(await verdict(mergedPull({ timeline: [reply] })), false);
 });

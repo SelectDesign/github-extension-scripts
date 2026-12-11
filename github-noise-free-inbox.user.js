@@ -120,10 +120,11 @@
               ... on IssueComment { createdAt body author { __typename login } }
               ... on PullRequestReview {
                 createdAt
+                submittedAt
                 state
                 body
                 author { __typename login }
-                comments(first: 30) { nodes { createdAt body author { __typename login } } }
+                comments(first: 30) { nodes { createdAt publishedAt body author { __typename login } } }
               }
               ... on ReadyForReviewEvent { createdAt }
               ... on MergedEvent { createdAt }
@@ -400,8 +401,11 @@
     }
   }
 
+  // Reviews and review comments are dated by when they were posted. Their createdAt is when the
+  // draft was started, which can be long before anyone else saw them.
   function nodeTime(node) {
-    return Date.parse(node?.commit?.committedDate || node?.createdAt || "") || 0;
+    const at = node?.commit?.committedDate || node?.submittedAt || node?.publishedAt || node?.createdAt;
+    return Date.parse(at || "") || 0;
   }
 
   function isMergeFromOtherBranchMessage(message) {
@@ -565,7 +569,7 @@
   function discussionComments(nodes) {
     const comments = [];
     const add = (comment) => {
-      const at = Date.parse(comment?.createdAt || "") || 0;
+      const at = nodeTime(comment);
       if (at) comments.push({ at, body: String(comment.body || ""), author: comment.author });
     };
     for (const node of nodes) {
