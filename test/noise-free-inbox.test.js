@@ -283,6 +283,21 @@ test("fails the check when the sub-PR lookup fails, so the caller keeps and repo
   await assert.rejects(script.inspectPullNotification(PR, "token"), { kind: "permission" });
 });
 
+test("keeps a commit whose title points at an issue, without failing the check", async () => {
+  const main = activity({ timeline: [commitNode("i1", "Fix login (#7)")] });
+  const child = {
+    data: { repository: { p0: null } },
+    errors: [
+      {
+        type: "NOT_FOUND",
+        path: ["repository", "p0"],
+        message: "Could not resolve to a PullRequest with the number of 7.",
+      },
+    ],
+  };
+  assert.equal(await verdict(graphqlResponder({ main, child })), false);
+});
+
 test("dismisses another reviewer's approval on a PR I reviewed but did not author", async () => {
   const timeline = [reviewNode("APPROVED", "teammate")];
   assert.equal(await verdict(graphqlResponder({ main: activity({ timeline }) })), true);
@@ -374,6 +389,26 @@ test("keeps a rebase followed by a new commit", async () => {
     "main...c2": pullDiff("f2", [["a1", "Add widget"], ["c2", "Add widget settings"]]),
   };
   assert.equal(await verdict(compareResponder(diffs, main)), false);
+});
+
+test("keeps an unreviewed PR when an older commit was pushed along with a base merge", async () => {
+  const timeline = [
+    { __typename: "IssueComment", createdAt: "2026-01-01T08:00:00Z" },
+    commitNode("c1", "Add widget", { at: "2026-01-01T09:00:00Z" }),
+    commitNode("m1", BASE_MERGE, { at: "2026-01-01T15:00:00Z", parents: 2 }),
+  ];
+  const main = activity({ reviews: [], timeline });
+  assert.equal(await verdict(graphqlResponder({ main })), false);
+});
+
+test("dismisses a base merge on an unreviewed PR when its commits came before other activity", async () => {
+  const timeline = [
+    commitNode("c1", "Add widget", { at: "2026-01-01T07:00:00Z" }),
+    { __typename: "IssueComment", createdAt: "2026-01-01T08:00:00Z" },
+    commitNode("m1", BASE_MERGE, { at: "2026-01-01T15:00:00Z", parents: 2 }),
+  ];
+  const main = activity({ reviews: [], timeline });
+  assert.equal(await verdict(graphqlResponder({ main })), true);
 });
 
 test("dismisses activity when the head is still the commit I reviewed", async () => {

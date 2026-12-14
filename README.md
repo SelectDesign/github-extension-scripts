@@ -103,6 +103,10 @@ The token can't approve, merge, push, comment, or change anything.
 - **Rebase merges aren't recognized as sub-PRs.** GitHub doesn't put the PR number in rebased
   commits, so they count as new commits and the notification stays.
 - **One org per token.** Notifications from other orgs or personal repos always stay.
+- **On PRs you haven't reviewed, commits are judged by date.** With no reviewed commit to compare
+  against, the script looks at the latest burst of activity plus commits written since the activity
+  before it. A commit written before a comment but pushed later, along with a merge from `main`, is
+  missed, and the notification is dismissed. GitHub doesn't record when an ordinary push happened.
 
 ### Uninstall
 

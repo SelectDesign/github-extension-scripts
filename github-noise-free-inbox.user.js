@@ -352,11 +352,16 @@
     return payload;
   }
 
-  async function graphql(token, query, variables) {
+  // isExpected(error) marks errors that only blank out a field the caller can do without. The rest
+  // of the data is returned when every error is expected.
+  async function graphql(token, query, variables, isExpected = () => false) {
     const { status, payload } = await apiRequest("POST", "/graphql", token, { query, variables });
     if (status === 401) forgetRejectedToken(token);
     if (status < 200 || status >= 300) {
       throw githubError(status, payload?.message || `GitHub API ${status}`);
+    }
+    if (payload?.errors?.length && payload.data && payload.errors.every(isExpected)) {
+      return payload.data;
     }
     if (payload?.errors?.length) {
       const paths = [
@@ -485,6 +490,8 @@
     return commits.slice(approvedAt + 1).every(isMergeFromOtherBranchCommit);
   }
 
+  // A "(#N)" title can point at an issue rather than a PR. GitHub reports that number as NOT_FOUND,
+  // and it is left out, so its commit counts as not covered.
   async function loadChildPulls(pr, token, numbers) {
     const fields = numbers
       .map((number, index) => `p${index}: pullRequest(number: ${number}) { ${CHILD_PULL_FIELDS} }`)
@@ -492,7 +499,12 @@
     const data = await graphql(
       token,
       `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ${fields} } }`,
-      { owner: pr.owner, name: pr.repo }
+      { owner: pr.owner, name: pr.repo },
+      (error) =>
+        error.type === "NOT_FOUND" &&
+        error.path?.length === 2 &&
+        error.path[0] === "repository" &&
+        /^p\d+$/.test(error.path[1])
     );
     return numbers.map((_, index) => data.repository?.[`p${index}`]).filter(Boolean);
   }
@@ -671,9 +683,29 @@
     return times.length ? Math.max(...times) - LATEST_CLUSTER_MS : 0;
   }
 
-  function latestClusterNodes(nodes) {
+  // The latest burst of activity, plus every commit written since the activity before the burst.
+  // A commit is dated when it was written, so an older commit may have been pushed in the burst.
+  // sinceMs is the earliest time the burst's push could reach back to. A commit written before that
+  // activity but pushed in the burst is still missed. GitHub doesn't record when an ordinary push
+  // happened, and judging every commit on the page would keep nearly every base-merge notification.
+  function latestCluster(nodes) {
     const start = latestClusterStart(nodes);
-    return start ? nodes.filter((node) => nodeTime(node) >= start) : [];
+    if (!start) return { sinceMs: 0, nodes: [] };
+    const sinceMs = Math.max(
+      0,
+      ...nodes
+        .filter((node) => node.__typename !== "PullRequestCommit")
+        .map(nodeTime)
+        .filter((at) => at && at < start)
+    );
+    return {
+      sinceMs,
+      nodes: nodes.filter(
+        (node) =>
+          nodeTime(node) >= start ||
+          (node.__typename === "PullRequestCommit" && nodeTime(node) > sinceMs)
+      ),
+    };
   }
 
   // True when the query's page of timeline items may have left out activity after sinceMs. Commit
@@ -898,11 +930,12 @@
         null
       );
     const latestReviewAt = Date.parse(latestReview?.submittedAt) || 0;
-    if (timelineMayBeIncomplete(pull, nodes, latestReviewAt || latestClusterStart(nodes))) {
+    const cluster = latestReviewAt ? null : latestCluster(nodes);
+    if (timelineMayBeIncomplete(pull, nodes, latestReviewAt || cluster.sinceMs)) {
       return { noise: false, detail: "timeline-truncated" };
     }
 
-    const window = latestReviewAt ? meaningfulNodesSince(nodes, latestReviewAt) : latestClusterNodes(nodes);
+    const window = latestReviewAt ? meaningfulNodesSince(nodes, latestReviewAt) : cluster.nodes;
     const noise = await isBranchUpdateOnly(pr, token, window, {
       login,
       ownReview: Boolean(latestReviewAt),
