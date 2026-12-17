@@ -64,6 +64,17 @@
   const DECISION_LOG_LIMIT = 300;
   const DECISION_LOG_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
   const DECISION_DIALOG_ID = "tm-inbox-decisions";
+  // Timing for recent filter passes, keyed by the pass's start time (the decision log's run), so the
+  // log can show where a slow pass spent its time: GitHub requests or writing the log itself.
+  const PASS_STATS_KEY = "passStats";
+  const PASS_STATS_LIMIT = 50;
+  // PRs the filter kept, mapped to the notification's updated time when it checked them. GitHub
+  // bumps that time on any activity the viewer is notified about, including the viewer's own review,
+  // so a row showing the same time has nothing new and is kept without asking GitHub again. Only
+  // kept rows are remembered, so a stale entry can keep a row too long but never dismiss one.
+  // Entries expire, and a new script version ignores them, so a rule change re-judges every row.
+  const KEPT_CACHE_KEY = "keptChecks";
+  const KEPT_CACHE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
   // Labels for each decision outcome. "done-failed": the filter would dismiss it, but GitHub refused
   // the Done request, so it stayed. "not-checked": skipped after an error that fails every check.
   const OUTCOMES = {
@@ -366,6 +377,9 @@
   const alertSections = new Map();
   let renderedAlertKey = "";
   let tokenRejected = false;
+  // GitHub API requests made since the script loaded. Checks run one at a time, so the difference
+  // across one check is that check's request count.
+  let apiRequestCount = 0;
 
   function onNotificationsPage() {
     return location.pathname === "/notifications" || location.pathname.startsWith("/notifications/");
@@ -434,6 +448,7 @@
   }
 
   function apiRequest(method, path, token, body) {
+    apiRequestCount += 1;
     return new Promise((resolve, reject) => {
       GM_xmlhttpRequest({
         method,
@@ -1111,6 +1126,8 @@
     meta.textContent = [
       `Checked ${new Date(entry.at).toLocaleString()}`,
       entry.inboxReason ? `inbox reason: ${entry.inboxReason}` : null,
+      entry.checkMs != null ? `check took ${formatMs(entry.checkMs)} (${plural(entry.requests, "GitHub request")})` : null,
+      entry.doneMs != null ? `marking done took ${formatMs(entry.doneMs)}` : null,
     ]
       .filter(Boolean)
       .join(" · ");
@@ -1186,8 +1203,10 @@
       copyText(decisionLogText(shown), event.currentTarget, list)
     );
     const clear = alertButton("Clear log", "btn btn-sm btn-danger", () => {
-      if (!window.confirm("Delete every logged decision?")) return;
+      if (!window.confirm("Delete every logged decision? Every row will also be checked again on the next load.")) return;
       GM_deleteValue(DECISION_LOG_KEY);
+      GM_deleteValue(PASS_STATS_KEY);
+      GM_deleteValue(KEPT_CACHE_KEY);
       render();
     });
     const close = alertButton("Close", "btn btn-sm", () => dialog.close());
@@ -1204,6 +1223,7 @@
       }
       const runs = new Map();
       for (const entry of shown) runs.set(entry.run, [...(runs.get(entry.run) || []), entry]);
+      const passStats = new Map(readPassStats().map((stats) => [stats.run, stats]));
       for (const [run, entries] of runs) {
         const counts = Object.entries(
           entries.reduce((tally, entry) => {
@@ -1213,7 +1233,12 @@
         ).map(([label, count]) => `${label} ${count}`);
         const group = document.createElement("h3");
         group.className = "tm-log-run";
-        group.textContent = `Filter pass at ${new Date(run).toLocaleString()} · ${counts.join(", ")}`;
+        const stats = passStats.get(run);
+        const timing = stats
+          ? ` · took ${formatMs(stats.totalMs)}: ${plural(stats.requests, "GitHub request")}, ` +
+            `${formatMs(stats.logWriteMs)} writing the log (${stats.logEntries} entries, ${Math.round(stats.logBytes / 1024)} KB)`
+          : "";
+        group.textContent = `Filter pass at ${new Date(run).toLocaleString()} · ${counts.join(", ")}${timing}`;
         list.append(group, ...entries.map((entry) => decisionEntryElement(entry, list)));
       }
     }
@@ -1517,7 +1542,14 @@
         const link = row.querySelector("a.notification-list-item-link");
         const pr = parsePrFromHref(link?.getAttribute("href"));
         if (!pr) return null;
-        return { row, pr, key: prKey(pr), title: rowTitle(row, link), inboxReason: rowInboxReason(row) };
+        return {
+          row,
+          pr,
+          key: prKey(pr),
+          title: rowTitle(row, link),
+          inboxReason: rowInboxReason(row),
+          updatedAt: row.querySelector("relative-time[datetime], time[datetime]")?.getAttribute("datetime") || null,
+        };
       })
       .filter(Boolean);
   }
@@ -1552,8 +1584,10 @@
     GM_setValue(DECISION_LOG_KEY, log);
   }
 
+  // Returns how long the write took, in ms, so the pass can report time spent on the log.
   function logDecision(item, run, outcome, details) {
     const { owner, repo, number } = item.pr;
+    const started = performance.now();
     appendDecisionLog({
       run,
       at: new Date().toISOString(),
@@ -1562,9 +1596,48 @@
       url: `https://github.com/${owner}/${repo}/pull/${number}`,
       title: item.title || "",
       inboxReason: item.inboxReason || null,
+      notificationUpdatedAt: item.updatedAt || null,
       outcome,
       ...details,
     });
+    return performance.now() - started;
+  }
+
+  function readKeptCache() {
+    const cache = GM_getValue(KEPT_CACHE_KEY, {});
+    return cache && typeof cache === "object" ? cache : {};
+  }
+
+  // Returns the cached keep for a row whose notification hasn't changed since it was checked.
+  // updatedAt is the row's timestamp. Rows without one are always checked.
+  function cachedKeep(cache, key, updatedAt, now = Date.now()) {
+    const entry = cache[key];
+    if (!entry || !updatedAt || entry.updatedAt !== updatedAt) return null;
+    if (entry.version !== GM_info.script.version || now - entry.checkedAt > KEPT_CACHE_MAX_AGE_MS) return null;
+    return entry;
+  }
+
+  // Records a kept row, or forgets it when it wasn't kept, and drops expired entries.
+  function rememberKeep(key, updatedAt, kept, now = Date.now()) {
+    const cache = Object.fromEntries(
+      Object.entries(readKeptCache()).filter(([, entry]) => now - entry.checkedAt <= KEPT_CACHE_MAX_AGE_MS)
+    );
+    if (kept && updatedAt) cache[key] = { updatedAt, version: GM_info.script.version, checkedAt: now };
+    else delete cache[key];
+    GM_setValue(KEPT_CACHE_KEY, cache);
+  }
+
+  function readPassStats() {
+    const stats = GM_getValue(PASS_STATS_KEY, []);
+    return Array.isArray(stats) ? stats : [];
+  }
+
+  function savePassStats(stats) {
+    GM_setValue(PASS_STATS_KEY, [...readPassStats(), stats].slice(-PASS_STATS_LIMIT));
+  }
+
+  function formatMs(ms) {
+    return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`;
   }
 
   // The last step is the verdict, so it doubles as the one-line summary.
@@ -1600,6 +1673,9 @@
     const generation = filterGeneration;
     const superseded = () => generation !== filterGeneration;
     const run = new Date().toISOString();
+    const passStarted = performance.now();
+    const requestsAtStart = apiRequestCount;
+    let logWriteMs = 0;
     if (!filterRan) setFilterStatus("Inbox filter: checking…");
 
     try {
@@ -1620,11 +1696,19 @@
 
       let kept = 0;
       let checked = 0;
+      let unchanged = 0;
       let fatal = false;
       const failures = [];
       const archives = [];
+      const keptCache = readKeptCache();
       for (const item of candidates) {
-        if (!keptKeys.has(item.key)) showRowSpinner(item.row);
+        if (keptKeys.has(item.key)) continue;
+        if (cachedKeep(keptCache, item.key, item.updatedAt)) {
+          keptKeys.add(item.key);
+          unchanged += 1;
+          continue;
+        }
+        showRowSpinner(item.row);
       }
       for (const item of candidates) {
         if (keptKeys.has(item.key)) {
@@ -1636,28 +1720,37 @@
           keptKeys.add(item.key);
           clearRowSpinner(item.row);
           kept += 1;
-          logDecision(item, run, "not-checked", {
+          logWriteMs += logDecision(item, run, "not-checked", {
             summary: "Kept without checking: an earlier check failed in a way every check would.",
           });
           continue;
         }
 
         checked += 1;
+        const checkStarted = performance.now();
+        const requestsBefore = apiRequestCount;
+        const timing = () => ({
+          checkMs: Math.round(performance.now() - checkStarted),
+          requests: apiRequestCount - requestsBefore,
+        });
         try {
           const result = await inspectPullNotification(item.pr, token);
           if (superseded()) return;
           console.info(LOG, item.key, result);
-          const details = decisionDetails(result);
+          const details = { ...decisionDetails(result), ...timing() };
           if (!result.noise) {
             keptKeys.add(item.key);
             clearRowSpinner(item.row);
             kept += 1;
-            logDecision(item, run, "kept", details);
+            logWriteMs += logDecision(item, run, "kept", details);
+            rememberKeep(item.key, item.updatedAt, true);
             continue;
           }
+          const doneStarted = performance.now();
           archives.push(
             dismissInboxRow(item).then((ok) => {
-              logDecision(item, run, ok ? "dismissed" : "done-failed", details);
+              const doneMs = Math.round(performance.now() - doneStarted);
+              logWriteMs += logDecision(item, run, ok ? "dismissed" : "done-failed", { ...details, doneMs });
               return ok;
             })
           );
@@ -1666,7 +1759,10 @@
           console.warn(LOG, "inbox filter failed", item.key, error);
           const kind = error?.kind || "other";
           failures.push({ pr: item.pr, kind, message: shortError(error) });
-          logDecision(item, run, "error", { summary: `Kept: the check failed (${kind}): ${shortError(error)}.` });
+          logWriteMs += logDecision(item, run, "error", {
+            summary: `Kept: the check failed (${kind}): ${shortError(error)}.`,
+            ...timing(),
+          });
           if (kind === "token") tokenRejected = true;
           fatal = FATAL_ERROR_KINDS.has(kind);
           keptKeys.add(item.key);
@@ -1679,8 +1775,21 @@
       if (superseded()) return;
       const dismissed = archives.length - archiveFailures;
       kept += archiveFailures;
-      const summary = `Inbox filter: dismissed ${dismissed}, kept ${kept}`;
+      const skipped = unchanged ? ` (${unchanged} unchanged since the last check)` : "";
+      const summary = `Inbox filter: dismissed ${dismissed}, kept ${kept}${skipped}`;
       console.info(LOG, summary, { failures: failures.length, archiveFailures });
+      if (checked) {
+        const log = readDecisionLog();
+        savePassStats({
+          run,
+          totalMs: Math.round(performance.now() - passStarted),
+          checked,
+          requests: apiRequestCount - requestsAtStart,
+          logWriteMs: Math.round(logWriteMs),
+          logEntries: log.length,
+          logBytes: JSON.stringify(log).length,
+        });
+      }
       setFilterStatus(summary, { log: true });
       setAlertSections("token", []);
       if (checked) setAlertSections("checks", checkFailureSections(failures));

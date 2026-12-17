@@ -89,6 +89,13 @@ menu. The log lists every PR the script checked in the last 14 days, grouped by 
 reason for each decision. Open **How it decided** on an entry to see each step and the PR data it was
 based on: your latest review, the activity it judged, and the commits it compared.
 
+Each entry also says how long its check took and how many GitHub requests it made. Each pass says
+how long it took in total and how much of that was spent writing the log.
+
+A row the script kept isn't checked again while its notification shows the same updated time, for
+up to 24 hours. The status line counts those as `unchanged since the last check`. **Clear log** makes
+the next load check every row again.
+
 If a notification was dismissed by mistake, type its PR number in the filter box, click **Copy**,
 and paste the result into an issue. **Copy report** copies every entry the filters leave showing.
 

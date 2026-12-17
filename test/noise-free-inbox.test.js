@@ -14,13 +14,16 @@ const vm = require("node:vm");
 const SCRIPT_PATH = path.join(__dirname, "..", "github-noise-free-inbox.user.js");
 const EXPORTED = [
   "appendDecisionLog",
+  "cachedKeep",
   "checkFailureSections",
   "dismissInboxRow",
   "inspectPullNotification",
   "isMergeFromOtherBranchMessage",
   "matchesDecisionFilter",
   "readDecisionLog",
+  "readKeptCache",
   "referencedPullNumber",
+  "rememberKeep",
   "viewerApprovedFinalHead",
 ];
 const VIEWER = "reviewer";
@@ -826,6 +829,35 @@ test("keeps the decision log within its age and size limits", () => {
   assert.equal(log.length, 300);
   assert.equal(log[0].key, "pr-5");
   assert.equal(log.at(-1).key, "pr-304");
+});
+
+test("skips a kept row only while its notification is unchanged, recent, and from this version", () => {
+  const store = new Map();
+  const { cachedKeep, readKeptCache, rememberKeep } = loadScript(undefined, store);
+  const checkedAt = Date.parse("2026-01-02T00:00:00Z");
+  const updatedAt = "2026-01-01T12:00:00Z";
+  rememberKeep("SelectDesign/rta-api#1", updatedAt, true, checkedAt);
+  const cache = readKeptCache();
+
+  assert.ok(cachedKeep(cache, "SelectDesign/rta-api#1", updatedAt, checkedAt + 1000));
+  assert.equal(cachedKeep(cache, "SelectDesign/rta-api#1", "2026-01-01T13:00:00Z", checkedAt + 1000), null);
+  assert.equal(cachedKeep(cache, "SelectDesign/rta-api#1", null, checkedAt + 1000), null);
+  assert.equal(cachedKeep(cache, "SelectDesign/rta-api#2", updatedAt, checkedAt + 1000), null);
+  assert.equal(cachedKeep(cache, "SelectDesign/rta-api#1", updatedAt, checkedAt + 25 * 60 * 60 * 1000), null);
+
+  const otherVersion = { "SelectDesign/rta-api#1": { ...cache["SelectDesign/rta-api#1"], version: "0.9.0" } };
+  assert.equal(cachedKeep(otherVersion, "SelectDesign/rta-api#1", updatedAt, checkedAt + 1000), null);
+});
+
+test("doesn't remember a row without a timestamp, and forgets a row that wasn't kept", () => {
+  const store = new Map();
+  const { readKeptCache, rememberKeep } = loadScript(undefined, store);
+  const now = Date.parse("2026-01-02T00:00:00Z");
+  rememberKeep("SelectDesign/rta-api#1", null, true, now);
+  assert.equal(Object.keys(readKeptCache()).length, 0);
+  rememberKeep("SelectDesign/rta-api#2", "2026-01-01T12:00:00Z", true, now);
+  rememberKeep("SelectDesign/rta-api#2", "2026-01-01T12:00:00Z", false, now);
+  assert.equal(Object.keys(readKeptCache()).length, 0);
 });
 
 test("filters logged decisions by PR, title words, and outcome", () => {

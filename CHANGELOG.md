@@ -22,6 +22,8 @@ earlier copy by hand, delete it from the Tampermonkey dashboard first so you don
 - Keeps a PR that's waiting on your review when it's rebased or merges `main`. Earlier versions
   dismissed it, so restacking a stack you hadn't reviewed yet cleared it from your inbox.
 - Dismisses a review request still in your inbox after you reviewed, when nothing has happened since.
+- Skips rows it kept earlier when their notification hasn't changed, so reloading the inbox makes
+  far fewer GitHub requests. The decision log shows how long each check and each pass took.
 - Stays off in the Done view, where every notification is already done.
 - Click `dismissed N, kept N` to see why each notification was dismissed or kept, step by step, for
   the last 14 days. Copy an entry into an issue to report a wrong dismissal.
