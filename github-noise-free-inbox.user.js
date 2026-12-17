@@ -1303,11 +1303,15 @@
     return section;
   }
 
-  // Shows every active problem in one box at the top of the inbox. Rebuilds only when the set of
-  // problems changes, because the page's MutationObserver calls this on every DOM change.
+  // Shows every active problem in one box at the top of the inbox. Rebuilds only when the problems
+  // or their wording change, because the page's MutationObserver calls this on every DOM change.
+  // The text is part of the key because a section keeps its signature (its snooze key) while its
+  // count, example PRs, or error message change from one pass to the next.
   function renderAlert() {
     const sections = activeAlertSections();
-    const key = sections.map((section) => section.signature).join("|");
+    const key = sections.length
+      ? JSON.stringify(sections.map(({ signature, title, body }) => [signature, title, body]))
+      : "";
     const existing = document.getElementById(ALERT_ID);
     if (key === renderedAlertKey && Boolean(existing) === Boolean(key)) return;
     renderedAlertKey = key;
