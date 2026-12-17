@@ -45,7 +45,8 @@
 // marked done through GitHub's own inbox form with the browser session, not the token, because
 // GitHub's notifications API rejects fine-grained tokens. Only rows on the current page are checked.
 // The script loads on every github.com page because GitHub moves between pages without a full
-// reload, and Tampermonkey only injects on a real page load. mount checks for /notifications.
+// reload, and Tampermonkey only injects on a real page load. mount checks for /notifications, and
+// stays off in the Done view, whose rows are already done.
 (function () {
   "use strict";
 
@@ -368,6 +369,17 @@
 
   function onNotificationsPage() {
     return location.pathname === "/notifications" || location.pathname.startsWith("/notifications/");
+  }
+
+  // The Done view (an is:done search) lists notifications already marked done. There is nothing to
+  // dismiss there, and logging those rows as dismissed would make the decision log misleading.
+  function onDoneView() {
+    const query = new URLSearchParams(location.search).get("query") || "";
+    return /(^|\s)is:done(\s|$)/i.test(query);
+  }
+
+  function filterAppliesHere() {
+    return onNotificationsPage() && !onDoneView();
   }
 
   function parsePrFromHref(href) {
@@ -1573,7 +1585,7 @@
   }
 
   async function filterInboxBaseBranchUpdates() {
-    if (filterInFlight || !onNotificationsPage()) return;
+    if (filterInFlight || !filterAppliesHere()) return;
     const token = storedToken();
     if (!token) {
       console.warn(LOG, "inbox filter idle: no GitHub token. Use the Tampermonkey menu to save one.");
@@ -1720,7 +1732,7 @@
   }
 
   function scheduleInboxFilter() {
-    if (!onNotificationsPage()) return;
+    if (!filterAppliesHere()) return;
     if (filterQueued || filterInFlight) return;
     if (filterRan && !hasUncheckedInboxRows()) return;
     filterQueued = true;
@@ -1733,6 +1745,11 @@
   function mount() {
     if (!onNotificationsPage()) {
       resetInboxFilterState();
+      return;
+    }
+    if (onDoneView()) {
+      resetInboxFilterState();
+      setFilterStatus("Inbox filter: off in the Done view, since these notifications are already done.");
       return;
     }
     if (alertSections.size) renderAlert();
