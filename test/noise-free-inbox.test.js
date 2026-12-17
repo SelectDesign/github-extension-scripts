@@ -483,6 +483,29 @@ test("dismisses activity when the head is still the commit I reviewed", async ()
   assert.equal(await verdict(compareResponder({}, main)), true);
 });
 
+test("dismisses a review request left over after I approved the current head", async () => {
+  const main = activity({ reviews: [review("APPROVED", REVIEWED_AT, VIEWER, "r1")], headRefOid: "r1" });
+  const result = await inspect(compareResponder({}, main));
+  assert.equal(result.noise, true);
+  assert.equal(
+    result.steps.at(-1),
+    "Dismissible: the head is still r1, the reference commit, so the code hasn't changed."
+  );
+});
+
+test("keeps a PR with no activity since my review when the author re-requested it", async () => {
+  const main = activity({
+    reviews: [review("APPROVED", REVIEWED_AT, VIEWER, "r1")],
+    requested: [VIEWER],
+    headRefOid: "r1",
+  });
+  assert.equal(await verdict(compareResponder({}, main)), false);
+});
+
+test("keeps an unreviewed PR with no activity to judge", async () => {
+  assert.equal(await verdict(graphqlResponder({ main: activity({ reviews: [] }) })), false);
+});
+
 test("dismisses a base-branch merge after my review that changed the PR's diff", async () => {
   const main = activity({
     reviews: [review("APPROVED", REVIEWED_AT, VIEWER, "r1")],

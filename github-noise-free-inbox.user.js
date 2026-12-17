@@ -853,6 +853,10 @@
   async function isBranchUpdateOnly(pr, token, nodes, context = {}) {
     const { login, ownReview, ownPr, reviewedOid } = context;
     const note = (text) => context.steps?.push(text);
+    if (!nodes.length && reviewedOid) {
+      note(`Nothing happened after your review, so the code is compared with ${shortOid(reviewedOid)}, the commit you reviewed.`);
+      return codeUnchangedSince(pr, token, reviewedOid, context);
+    }
     if (!nodes.length) {
       note("Kept: there is no activity in the window to judge.");
       return false;
