@@ -28,6 +28,8 @@
 //   compared with the head before the first force push in the newest burst, if there was one.
 // - Rebases are ignored: the PR's own diff is identical before and after.
 // - Merges of another branch into the PR branch ("Merge branch 'main' into …") are ignored.
+// - Neither of those two dismisses an open PR whose author is still waiting on your review (you're a
+//   requested reviewer by name). The notification is the review request, and a rebase doesn't answer it.
 // - Commits from sub-PRs merged into this PR's head branch are ignored when you approved the sub-PR
 //   and nothing but branch merges landed on it after your approval.
 // - Approvals by others with no comment are ignored on PRs you reviewed but did not author. On your
@@ -128,6 +130,9 @@
               author { login }
               commit { oid }
             }
+          }
+          reviewRequests(first: 30) {
+            nodes { requestedReviewer { __typename ... on User { login } } }
           }
           timelineItems(last: 40, itemTypes: [${TIMELINE_ITEM_TYPES.join(", ")}]) {
             pageInfo { hasPreviousPage }
@@ -614,6 +619,26 @@
     );
   }
 
+  // True when the viewer is still asked to review, by name. GitHub drops the request once the viewer
+  // submits a review, so a pending one means the author is waiting on them. A request sent to one of
+  // the viewer's teams isn't seen, because reading team membership needs an org permission.
+  function viewerReviewRequested(pull, login) {
+    if (!login) return false;
+    return (pull.reviewRequests?.nodes || []).some((node) => node?.requestedReviewer?.login === login);
+  }
+
+  // Verdict for activity that left the PR's own code as it was: a rebase, or merges from another
+  // branch. That's noise, unless the viewer still owes a review. Then the notification is the review
+  // request itself, and a rebase doesn't answer it.
+  function unchangedCodeVerdict(context, reason) {
+    if (context.reviewPending) {
+      context.steps?.push(`Kept: ${reason}, but your review is still requested.`);
+      return false;
+    }
+    context.steps?.push(`Dismissible: ${reason}.`);
+    return true;
+  }
+
   // GitHub writes "Title (#123)" for squash merges and "Merge pull request #123 from …" for merge
   // commits. Rebase merges carry no PR number, so they are never matched.
   function referencedPullNumber(commit) {
@@ -754,8 +779,10 @@
       return false;
     }
     if (referenceOid === headRefOid) {
-      note(`Dismissible: the head is still ${shortOid(headRefOid)}, the reference commit, so the code hasn't changed.`);
-      return true;
+      return unchangedCodeVerdict(
+        context,
+        `the head is still ${shortOid(headRefOid)}, the reference commit, so the code hasn't changed`
+      );
     }
     const [before, after] = await Promise.all([
       pullDiffAt(pr, token, baseRefName, referenceOid),
@@ -768,10 +795,7 @@
       `Compared the PR's own diff against ${baseRefName} at ${shortOid(referenceOid)} (${plural(before.fileCount, "file")}) ` +
         `and at head ${shortOid(headRefOid)} (${plural(after.fileCount, "file")}): ${sameDiff ? "identical" : "different"}${truncated}.`
     );
-    if (sameDiff) {
-      note("Dismissible: the diff is unchanged, so the new head is a rebase.");
-      return true;
-    }
+    if (sameDiff) return unchangedCodeVerdict(context, "the diff is unchanged, so the new head is a rebase");
     if (!before.commitsComplete || !after.commitsComplete) {
       note("Kept: GitHub truncated a commit list, so the new commits can't be checked one by one.");
       return false;
@@ -786,8 +810,10 @@
       (commit) => !seen.has(commit.oid) && !isMergeFromOtherBranchCommit(commit)
     );
     if (!changes.length) {
-      note(`Dismissible: every commit added since ${shortOid(referenceOid)} is a merge from another branch.`);
-      return true;
+      return unchangedCodeVerdict(
+        context,
+        `every commit added since ${shortOid(referenceOid)} is a merge from another branch`
+      );
     }
     note(`Commits added since ${shortOid(referenceOid)}, not counting merges from another branch: ${commitList(changes)}.`);
     const covered = await commitsFromApprovedChildPulls(pr, token, changes, context);
@@ -852,8 +878,7 @@
       return false;
     }
     if (!commits.length) {
-      note("Dismissible: the window has only merges from another branch and ignored events.");
-      return true;
+      return unchangedCodeVerdict(context, "the window has only merges from another branch and ignored events");
     }
     note(`Commits in the window, not counting merges from another branch: ${commitList(commits)}.`);
     const covered = await commitsFromApprovedChildPulls(pr, token, commits, context);
@@ -1360,11 +1385,12 @@
   // steps: the reasoning in order, ending with the verdict. facts: what GitHub reported about the PR,
   // so a surprising verdict can be checked against the data it was based on.
   async function inspectPullNotification(pr, token) {
-    const data = await graphql(token, ACTIVITY_QUERY, {
-      owner: pr.owner,
-      name: pr.repo,
-      number: pr.number,
-    });
+    const data = await graphql(
+      token,
+      ACTIVITY_QUERY,
+      { owner: pr.owner, name: pr.repo, number: pr.number },
+      (error) => error.path?.includes("reviewRequests")
+    );
     const pull = data.repository?.pullRequest;
     if (!pull) {
       return { noise: false, detail: "missing-pr", steps: ["Kept: GitHub returned no PR for this number."], facts: {} };
@@ -1408,6 +1434,13 @@
     facts.yourLatestReview = latestReview
       ? { state: latestReview.state, submittedAt: latestReview.submittedAt, commit: latestReview.commit?.oid || null }
       : null;
+    const reviewPending = viewerReviewRequested(pull, login);
+    facts.yourReviewRequested = reviewPending;
+    if (reviewPending) {
+      steps.push(
+        "Your review is still requested, so a rebase or a merge from another branch can't dismiss this. Only sub-PRs you approved can."
+      );
+    }
     const cluster = latestReviewAt ? null : latestCluster(nodes);
     const sinceMs = latestReviewAt || cluster.sinceMs;
     if (timelineMayBeIncomplete(pull, nodes, sinceMs)) {
@@ -1433,6 +1466,7 @@
       baseRefName: pull.baseRefName,
       headRefName: pull.headRefName,
       headRefOid: pull.headRefOid,
+      reviewPending,
       steps,
     });
     return { noise, detail: latestReviewAt ? "after-own-review" : "latest-cluster", steps, facts };

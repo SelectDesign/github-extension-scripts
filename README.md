@@ -113,6 +113,9 @@ holds PR titles, logins, and commit titles. **Clear log** deletes it.
 - **Team mentions after a merge don't count.** On a merged PR you didn't write, a comment that
   mentions a team you're on (like `@SelectDesign/backend`) is dismissed. Seeing your teams would need
   an org permission the token doesn't have.
+- **Review requests to a team don't count.** A rebase or a merge from `main` doesn't dismiss a PR
+  that's waiting on your review, but only when you were asked by name. When the request went to a
+  team you're on, the script can't tell, for the same reason as team mentions.
 - **Rebase merges aren't recognized as sub-PRs.** GitHub doesn't put the PR number in rebased
   commits, so they count as new commits and the notification stays.
 - **One org per token.** Notifications from other orgs or personal repos always stay.

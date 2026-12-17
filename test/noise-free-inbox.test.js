@@ -109,12 +109,14 @@ const reviewNode = (state, login, at = AFTER_REVIEW, { draftedAt = at } = {}) =>
 });
 
 // truncated: GitHub has older timeline items than the ones returned.
+// requested: logins still asked to review the PR by name.
 function activity({
   author = "author",
   reviews = [review("APPROVED")],
   timeline = [],
   headRefOid = "head",
   truncated = false,
+  requested = [],
 } = {}) {
   return {
     data: {
@@ -126,6 +128,9 @@ function activity({
           headRefName: "feature",
           headRefOid,
           reviews: { nodes: reviews },
+          reviewRequests: {
+            nodes: requested.map((login) => ({ requestedReviewer: { __typename: "User", login } })),
+          },
           timelineItems: { nodes: timeline, pageInfo: { hasPreviousPage: truncated } },
         },
       },
@@ -351,6 +356,61 @@ test("dismisses a force push that only rebased the PR", async () => {
     "main...a1": pullDiff("f1", [["a0", "Start widget"], ["a1", "Finish widget"]]),
   };
   assert.equal(await verdict(compareResponder(diffs, main)), true);
+});
+
+// A restacked PR I was asked to review and haven't: two force pushes that only rebased it, with the
+// rebased commit re-dated between them.
+function restackedPull({ requested }) {
+  const main = activity({
+    reviews: [],
+    requested,
+    timeline: [
+      forcePush("b1", "a1", "2026-01-02T15:09:15Z"),
+      commitNode("a2", "Add widget", { at: "2026-01-02T15:22:13Z" }),
+      forcePush("a1", "a2", "2026-01-02T15:23:54Z"),
+    ],
+    headRefOid: "a2",
+  });
+  const diffs = {
+    "main...b1": pullDiff("f1", [["b1", "Add widget"]]),
+    "main...a2": pullDiff("f1", [["a2", "Add widget"]]),
+  };
+  return compareResponder(diffs, main);
+}
+
+test("keeps a rebase on a PR whose author is waiting on my review", async () => {
+  const result = await inspect(restackedPull({ requested: ["teammate", VIEWER] }));
+  assert.equal(result.noise, false);
+  assert.equal(result.facts.yourReviewRequested, true);
+  assert.equal(result.steps.at(-1), "Kept: the diff is unchanged, so the new head is a rebase, but your review is still requested.");
+});
+
+test("dismisses a rebase on an unreviewed PR when only someone else's review is requested", async () => {
+  assert.equal(await verdict(restackedPull({ requested: ["teammate"] })), true);
+});
+
+test("keeps a base merge on a PR whose author is waiting on my review", async () => {
+  const main = activity({
+    reviews: [],
+    requested: [VIEWER],
+    timeline: [commitNode("m1", BASE_MERGE, { parents: 2 })],
+  });
+  assert.equal(await verdict(graphqlResponder({ main })), false);
+});
+
+test("dismisses a sub-PR I approved even while my review of the parent PR is requested", async () => {
+  const main = activity({ reviews: [], requested: [VIEWER], timeline: [commitNode("s1", "Add widget (#42)")] });
+  const child = { data: { repository: { p0: childPull() } } };
+  assert.equal(await verdict(graphqlResponder({ main, child })), true);
+});
+
+test("falls back to the other rules when GitHub won't show a team reviewer", async () => {
+  const main = activity({ timeline: [commitNode("m1", BASE_MERGE, { parents: 2 })] });
+  main.data.repository.pullRequest.reviewRequests.nodes = [{ requestedReviewer: null }];
+  main.errors = [
+    { type: "FORBIDDEN", path: ["repository", "pullRequest", "reviewRequests", "nodes", 0, "requestedReviewer"] },
+  ];
+  assert.equal(await verdict(graphqlResponder({ main })), true);
 });
 
 test("keeps a force push that rewrote an earlier commit but kept the last one", async () => {

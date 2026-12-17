@@ -19,5 +19,7 @@ earlier copy by hand, delete it from the Tampermonkey dashboard first so you don
   couldn't check, or notifications GitHub wouldn't mark done. Earlier versions only logged these to
   the browser console. You can dismiss the alert for a day.
 - Shows a row again if GitHub didn't mark it done. Earlier versions hid it either way.
+- Keeps a PR that's waiting on your review when it's rebased or merges `main`. Earlier versions
+  dismissed it, so restacking a stack you hadn't reviewed yet cleared it from your inbox.
 - Click `dismissed N, kept N` to see why each notification was dismissed or kept, step by step, for
   the last 14 days. Copy an entry into an issue to report a wrong dismissal.
