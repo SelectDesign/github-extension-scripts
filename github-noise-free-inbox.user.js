@@ -35,6 +35,7 @@
 // - Labels, mentions, review requests, and similar bookkeeping events are ignored.
 // Anything else keeps the notification. So does a PR with more activity in the window than one
 // query returns (the last 40 timeline items). A status line above the list reports what was dismissed.
+// Clicking it opens a log of each decision from the last two weeks, with the reasoning behind it.
 // Problems that stop the script from working (no token, a rejected token, PR checks that failed,
 // Done requests GitHub refused) show in an alert box over the inbox. The user can dismiss each
 // problem for a day.
@@ -54,6 +55,34 @@
   // Alert signatures the user dismissed, mapped to the time (epoch ms) each may show again.
   const ALERT_SNOOZE_KEY = "alertSnoozes";
   const ALERT_SNOOZE_MS = 24 * 60 * 60 * 1000;
+  // Every PR check the filter made, kept so the user can see later why a notification left the
+  // inbox. A dismissed row is gone by the time anyone wonders about it, so the log outlives the page.
+  const DECISION_LOG_KEY = "decisionLog";
+  const DECISION_LOG_LIMIT = 300;
+  const DECISION_LOG_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+  const DECISION_DIALOG_ID = "tm-inbox-decisions";
+  // Labels for each decision outcome. "done-failed": the filter would dismiss it, but GitHub refused
+  // the Done request, so it stayed. "not-checked": skipped after an error that fails every check.
+  const OUTCOMES = {
+    dismissed: { label: "Dismissed", className: "Label--done" },
+    kept: { label: "Kept", className: "Label--success" },
+    "done-failed": { label: "Done failed", className: "Label--danger" },
+    error: { label: "Check failed", className: "Label--danger" },
+    "not-checked": { label: "Not checked", className: "Label--attention" },
+  };
+  // Why GitHub notified the user, as printed on the inbox row. Recorded in the decision log, since a
+  // pending review request is the main thing a wrong dismissal hides.
+  const INBOX_REASONS = [
+    "review requested",
+    "team mention",
+    "mention",
+    "author",
+    "assign",
+    "comment",
+    "state change",
+    "ci activity",
+    "subscribed",
+  ];
   const TOKEN_SETTINGS_LINK = {
     label: "Open token settings",
     href: "https://github.com/settings/personal-access-tokens",
@@ -231,6 +260,87 @@
       justify-content: flex-end;
       padding-top: 8px;
       border-top: 1px solid var(--borderColor-muted, #d8dee4);
+    }
+    #${DECISION_DIALOG_ID} {
+      width: min(900px, calc(100vw - 32px));
+      max-height: 85vh;
+      padding: 16px;
+      font-size: 14px;
+      color: var(--fgColor-default, #1f2328);
+      background: var(--bgColor-default, #ffffff);
+      border: 1px solid var(--borderColor-default, #d0d7de);
+      border-radius: 8px;
+      box-shadow: var(--shadow-floating-large, 0 8px 24px rgba(140, 149, 159, 0.4));
+    }
+    #${DECISION_DIALOG_ID}[open] {
+      display: flex;
+      flex-direction: column;
+    }
+    #${DECISION_DIALOG_ID}::backdrop {
+      background: rgba(31, 35, 40, 0.5);
+    }
+    #${DECISION_DIALOG_ID} h2 {
+      margin: 0 0 4px;
+      font-size: 18px;
+    }
+    #${DECISION_DIALOG_ID} .tm-log-intro {
+      margin: 0 0 12px;
+      color: var(--fgColor-muted, #656d76);
+    }
+    #${DECISION_DIALOG_ID} .tm-log-controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--borderColor-muted, #d8dee4);
+    }
+    #${DECISION_DIALOG_ID} .tm-log-controls input {
+      flex: 1 1 220px;
+    }
+    #${DECISION_DIALOG_ID} .tm-log-list {
+      overflow-y: auto;
+      min-height: 0;
+    }
+    #${DECISION_DIALOG_ID} .tm-log-run {
+      margin: 16px 0 4px;
+      font-size: 13px;
+      color: var(--fgColor-muted, #656d76);
+    }
+    #${DECISION_DIALOG_ID} .tm-log-entry {
+      padding: 8px 0;
+      border-bottom: 1px solid var(--borderColor-muted, #d8dee4);
+    }
+    #${DECISION_DIALOG_ID} .tm-log-entry-head {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+    #${DECISION_DIALOG_ID} .tm-log-entry-title {
+      flex: 1;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    #${DECISION_DIALOG_ID} .tm-log-entry-summary {
+      margin-top: 4px;
+    }
+    #${DECISION_DIALOG_ID} .tm-log-entry-meta {
+      font-size: 12px;
+      color: var(--fgColor-muted, #656d76);
+    }
+    #${DECISION_DIALOG_ID} details ol {
+      margin: 4px 0 8px 20px;
+    }
+    #${DECISION_DIALOG_ID} details pre,
+    #${DECISION_DIALOG_ID} .tm-log-copy-fallback {
+      width: 100%;
+      max-height: 240px;
+      overflow: auto;
+      padding: 8px;
+      font-size: 12px;
+      background: var(--bgColor-muted, #f6f8fa);
+      border-radius: 6px;
     }
   `);
 
@@ -430,6 +540,46 @@
     return Date.parse(at || "") || 0;
   }
 
+  function isoTime(ms) {
+    return ms ? new Date(ms).toISOString() : "undated";
+  }
+
+  function shortOid(oid) {
+    return oid ? String(oid).slice(0, 7) : "unknown";
+  }
+
+  function commitHeadline(commit) {
+    return String(commit?.messageHeadline || commit?.message || "").split("\n")[0].trim();
+  }
+
+  function commitList(commits) {
+    return commits.map((commit) => `${shortOid(commit?.oid)} "${commitHeadline(commit)}"`).join(", ");
+  }
+
+  // One line per timeline item for the decision log, with enough detail to rebuild the decision.
+  function describeNode(node) {
+    const at = isoTime(nodeTime(node));
+    const by = node?.author?.login ? ` by ${node.author.login}` : "";
+    switch (node?.__typename) {
+      case "PullRequestCommit": {
+        const parents = node.commit?.parents?.totalCount;
+        const merge = parents >= 2 ? ", merge commit" : "";
+        return `commit ${shortOid(node.commit?.oid)} "${commitHeadline(node.commit)}" (${at}${merge})`;
+      }
+      case "HeadRefForcePushedEvent":
+        return `force push ${shortOid(node.beforeCommit?.oid)} -> ${shortOid(node.afterCommit?.oid)} (${at})`;
+      case "PullRequestReview": {
+        const summary = String(node.body || "").trim() ? ", with a summary" : "";
+        const inline = node.comments?.totalCount ? `, ${plural(node.comments.totalCount, "inline comment")}` : "";
+        return `${String(node.state || "").toLowerCase()} review${by}${summary}${inline} (${at})`;
+      }
+      case "IssueComment":
+        return `comment${by} (${at})`;
+      default:
+        return `${node?.__typename || "unknown item"}${by} (${at})`;
+    }
+  }
+
   function isMergeFromOtherBranchMessage(message) {
     const first = String(message || "").split("\n")[0].replace(/\s+/g, " ").trim();
     if (!first || /^merge pull request #\d+/i.test(first)) return false;
@@ -491,7 +641,7 @@
   }
 
   // A "(#N)" title can point at an issue rather than a PR. GitHub reports that number as NOT_FOUND,
-  // and it is left out, so its commit counts as not covered.
+  // and it is left out, so its commit counts as not covered. Returns { number, pull } pairs.
   async function loadChildPulls(pr, token, numbers) {
     const fields = numbers
       .map((number, index) => `p${index}: pullRequest(number: ${number}) { ${CHILD_PULL_FIELDS} }`)
@@ -506,33 +656,59 @@
         error.path[0] === "repository" &&
         /^p\d+$/.test(error.path[1])
     );
-    return numbers.map((_, index) => data.repository?.[`p${index}`]).filter(Boolean);
+    return numbers
+      .map((number, index) => ({ number, pull: data.repository?.[`p${index}`] }))
+      .filter((entry) => entry.pull);
   }
 
   // Returns the oids of commits that came from sub-PRs merged into this PR's head branch after the
   // viewer approved them. Those commits do not change the viewer's assessment of this PR.
-  async function commitsFromApprovedChildPulls(pr, token, commits, { login, headRefName }) {
+  async function commitsFromApprovedChildPulls(pr, token, commits, context) {
+    const { login, headRefName } = context;
+    const note = (text) => context.steps?.push(text);
     const covered = new Set();
-    if (!login || !headRefName) return covered;
+    if (!login || !headRefName) {
+      note("Sub-PR check skipped: the viewer or the PR's head branch is unknown.");
+      return covered;
+    }
     const numbers = [
       ...new Set(
         commits.map(referencedPullNumber).filter((number) => number && number !== pr.number)
       ),
     ];
-    if (!numbers.length || numbers.length > MAX_CHILD_PULLS) return covered;
+    if (!numbers.length) {
+      note("None of those commits name a sub-PR in their title, like \"(#123)\" or \"Merge pull request #123\".");
+      return covered;
+    }
+    if (numbers.length > MAX_CHILD_PULLS) {
+      note(`Those commits name ${numbers.length} PRs, more than the ${MAX_CHILD_PULLS} the sub-PR check reads.`);
+      return covered;
+    }
 
     const pulls = await loadChildPulls(pr, token, numbers);
-    const approved = [];
-    for (const pull of pulls) {
-      if (!pull.merged || pull.baseRefName !== headRefName) continue;
-      if (!viewerApprovedFinalHead(pull, login)) continue;
-      approved.push(pull);
+    const found = new Set(pulls.map((entry) => entry.number));
+    for (const number of numbers.filter((number) => !found.has(number))) {
+      note(`#${number}: not a pull request, so its commits count as new.`);
+    }
+    for (const { number, pull } of pulls) {
+      if (!pull.merged) {
+        note(`#${number}: not merged, so its commits count as new.`);
+        continue;
+      }
+      if (pull.baseRefName !== headRefName) {
+        note(`#${number}: merged into ${pull.baseRefName}, not this PR's branch ${headRefName}.`);
+        continue;
+      }
+      if (!viewerApprovedFinalHead(pull, login)) {
+        note(`#${number}: your latest review isn't an approval of its final head, so its commits count as new.`);
+        continue;
+      }
+      note(`#${number}: you approved its final head, so its commits count as reviewed.`);
       if (pull.mergeCommit?.oid) covered.add(pull.mergeCommit.oid);
       for (const node of pull.commits?.nodes || []) {
         if (node.commit?.oid) covered.add(node.commit.oid);
       }
     }
-    console.info(LOG, "child PR check", prKey(pr), { referenced: numbers, approved: approved.length });
     return covered;
   }
 
@@ -558,6 +734,7 @@
     }));
     return {
       fingerprint: `${payload.ahead_by ?? files.length}:${files.join("|")}`,
+      fileCount: files.length,
       filesComplete: files.length < COMPARE_FILE_LIMIT,
       commits,
       commitsComplete: commits.length >= (payload.total_commits ?? commits.length),
@@ -569,27 +746,63 @@
   // reference and every commit added since is a merge from another branch or comes from a sub-PR the
   // viewer approved. Commits are judged by ancestry, not dates, because a commit's date is when it
   // was written, which can be before the reference even when it was pushed after.
-  async function codeUnchangedSince(pr, token, referenceOid, { baseRefName, headRefOid, login, headRefName }) {
-    if (!referenceOid || !headRefOid || !baseRefName) return false;
-    if (referenceOid === headRefOid) return true;
+  async function codeUnchangedSince(pr, token, referenceOid, context) {
+    const { baseRefName, headRefOid } = context;
+    const note = (text) => context.steps?.push(text);
+    if (!referenceOid || !headRefOid || !baseRefName) {
+      note("Kept: the reference commit, head commit, or base branch is unknown, so the code can't be compared.");
+      return false;
+    }
+    if (referenceOid === headRefOid) {
+      note(`Dismissible: the head is still ${shortOid(headRefOid)}, the reference commit, so the code hasn't changed.`);
+      return true;
+    }
     const [before, after] = await Promise.all([
       pullDiffAt(pr, token, baseRefName, referenceOid),
       pullDiffAt(pr, token, baseRefName, headRefOid),
     ]);
     const sameDiff =
       before.filesComplete && after.filesComplete && before.fingerprint === after.fingerprint;
-    console.info(LOG, "code compare", prKey(pr), { sameDiff, reference: referenceOid, head: headRefOid });
-    if (sameDiff) return true;
-    if (!before.commitsComplete || !after.commitsComplete) return false;
-    if (!after.commits.some((commit) => commit.oid === referenceOid)) return false;
+    const truncated = before.filesComplete && after.filesComplete ? "" : ", but GitHub truncated a file list";
+    note(
+      `Compared the PR's own diff against ${baseRefName} at ${shortOid(referenceOid)} (${plural(before.fileCount, "file")}) ` +
+        `and at head ${shortOid(headRefOid)} (${plural(after.fileCount, "file")}): ${sameDiff ? "identical" : "different"}${truncated}.`
+    );
+    if (sameDiff) {
+      note("Dismissible: the diff is unchanged, so the new head is a rebase.");
+      return true;
+    }
+    if (!before.commitsComplete || !after.commitsComplete) {
+      note("Kept: GitHub truncated a commit list, so the new commits can't be checked one by one.");
+      return false;
+    }
+    if (!after.commits.some((commit) => commit.oid === referenceOid)) {
+      note(`Kept: the head doesn't descend from ${shortOid(referenceOid)}, so history was rewritten and the diff changed.`);
+      return false;
+    }
 
     const seen = new Set(before.commits.map((commit) => commit.oid));
     const changes = after.commits.filter(
       (commit) => !seen.has(commit.oid) && !isMergeFromOtherBranchCommit(commit)
     );
-    if (!changes.length) return true;
-    const covered = await commitsFromApprovedChildPulls(pr, token, changes, { login, headRefName });
-    return changes.every((commit) => covered.has(commit.oid));
+    if (!changes.length) {
+      note(`Dismissible: every commit added since ${shortOid(referenceOid)} is a merge from another branch.`);
+      return true;
+    }
+    note(`Commits added since ${shortOid(referenceOid)}, not counting merges from another branch: ${commitList(changes)}.`);
+    const covered = await commitsFromApprovedChildPulls(pr, token, changes, context);
+    return allCovered(changes, covered, note);
+  }
+
+  // Notes the verdict on commits checked against approved sub-PRs.
+  function allCovered(commits, covered, note) {
+    const uncovered = commits.filter((commit) => !covered.has(commit?.oid));
+    if (uncovered.length) {
+      note(`Kept: these commits aren't from a sub-PR you approved: ${commitList(uncovered)}.`);
+      return false;
+    }
+    note("Dismissible: every new commit came from a sub-PR you approved.");
+    return true;
   }
 
   function meaningfulNodesSince(nodes, sinceMs) {
@@ -601,12 +814,19 @@
   // commit in the window must be a merge from another branch or come from an approved sub-PR.
   async function isBranchUpdateOnly(pr, token, nodes, context = {}) {
     const { login, ownReview, ownPr, reviewedOid } = context;
-    if (!nodes.length) return false;
+    const note = (text) => context.steps?.push(text);
+    if (!nodes.length) {
+      note("Kept: there is no activity in the window to judge.");
+      return false;
+    }
     const commits = [];
     let firstPush = null;
     for (const node of nodes) {
       if (node.__typename === "ClosedEvent") continue;
-      if (ownReview && !ownPr && isOtherApprovalNode(node, login)) continue;
+      if (ownReview && !ownPr && isOtherApprovalNode(node, login)) {
+        note(`Ignored a bare approval by ${node.author.login}, since you reviewed this PR and didn't write it.`);
+        continue;
+      }
       if (isForcePushNode(node)) {
         if (!firstPush) firstPush = node;
         continue;
@@ -615,14 +835,29 @@
         if (!isNoiseCommitNode(node)) commits.push(node.commit);
         continue;
       }
+      note(`Kept: ${describeNode(node)} needs your attention.`);
       return false;
     }
     const referenceOid = reviewedOid || firstPush?.beforeCommit?.oid;
-    if (referenceOid) return codeUnchangedSince(pr, token, referenceOid, context);
-    if (firstPush) return false;
-    if (!commits.length) return true;
+    if (referenceOid) {
+      note(
+        reviewedOid
+          ? `The window has only commits, force pushes, and ignored events, so the code is compared with ${shortOid(reviewedOid)}, the commit you reviewed.`
+          : `The window has only commits, force pushes, and ignored events, so the code is compared with ${shortOid(referenceOid)}, the head before the first force push in the window.`
+      );
+      return codeUnchangedSince(pr, token, referenceOid, context);
+    }
+    if (firstPush) {
+      note("Kept: GitHub didn't record the head before the force push, so the code can't be compared.");
+      return false;
+    }
+    if (!commits.length) {
+      note("Dismissible: the window has only merges from another branch and ignored events.");
+      return true;
+    }
+    note(`Commits in the window, not counting merges from another branch: ${commitList(commits)}.`);
     const covered = await commitsFromApprovedChildPulls(pr, token, commits, context);
-    return commits.every((commit) => covered.has(commit?.oid));
+    return allCovered(commits, covered, note);
   }
 
   // Conversation comments, review summaries, and inline review comments, in one list.
@@ -651,24 +886,31 @@
   // after closing count as seen. Team mentions are not detected, because reading the viewer's teams
   // needs an org permission the token does not have. A review posted after closing with more inline
   // comments than the query returns always needs attention, since the unread ones could mention you.
-  function finishedPullNeedsAttention(pull, nodes, login) {
-    if (!login) return true;
+  function finishedPullNeedsAttention(pull, nodes, login, steps = []) {
+    const state = String(pull.state || "").toLowerCase();
+    if (!login) {
+      steps.push("Kept: GitHub didn't say who you are, so mentions can't be checked.");
+      return true;
+    }
     const ownPr = pull.author?.login === login;
     const closedAt = Date.parse(pull.closedAt || "") || 0;
-    const reviewCutOff = nodes.some(
+    const reviewCutOff = nodes.find(
       (node) =>
         node.__typename === "PullRequestReview" &&
         node.author?.login !== login &&
         nodeTime(node) > closedAt &&
         (node.comments?.totalCount ?? 0) > (node.comments?.nodes?.length ?? 0)
     );
-    if (reviewCutOff) return true;
+    if (reviewCutOff) {
+      steps.push(`Kept: ${describeNode(reviewCutOff)} came after the PR was ${state}, with more inline comments than were read.`);
+      return true;
+    }
     const comments = discussionComments(nodes).filter((comment) => comment.at > closedAt);
     const repliedAt = Math.max(
       0,
       ...comments.filter((comment) => comment.author?.login === login).map((comment) => comment.at)
     );
-    return comments.some(
+    const needsYou = comments.find(
       (comment) =>
         comment.at > repliedAt &&
         comment.author?.login &&
@@ -676,6 +918,16 @@
         comment.author.__typename !== "Bot" &&
         (ownPr || mentionsLogin(comment.body, login))
     );
+    if (needsYou) {
+      const what = ownPr ? "commented on your PR" : "mentioned you";
+      steps.push(`Kept: ${needsYou.author.login} ${what} at ${isoTime(needsYou.at)}, after it was ${state}.`);
+      return true;
+    }
+    steps.push(
+      `Dismissible: the PR was ${state} at ${isoTime(closedAt)}. No comment since then needs you ` +
+        `(${ownPr ? "on your own PR, any comment from a person counts" : "on a PR you didn't write, only an @-mention of you counts"}).`
+    );
+    return false;
   }
 
   function latestClusterStart(nodes) {
@@ -732,10 +984,206 @@
     return el;
   }
 
-  function setFilterStatus(text) {
+  // With log: true the text is a link that opens the decision log. The page's MutationObserver runs
+  // often, so the element is rebuilt only when its content changes.
+  function setFilterStatus(text, { log = false } = {}) {
     const el = filterStatusElement();
-    if (el.textContent === text) return;
-    el.textContent = text;
+    const key = `${log ? "log" : "text"}:${text}`;
+    if (el.dataset.statusKey === key) return;
+    el.dataset.statusKey = key;
+    if (!log) {
+      el.textContent = text;
+      return;
+    }
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "btn-link";
+    button.textContent = text;
+    button.title = "See why each notification was dismissed or kept";
+    button.addEventListener("click", openDecisionLog);
+    el.replaceChildren(button);
+  }
+
+  function decisionLogText(entries) {
+    const lines = entries.map((entry) => {
+      const label = OUTCOMES[entry.outcome]?.label || entry.outcome;
+      return `- ${label}: ${entry.key} "${entry.title}" (${entry.at}). ${entry.summary || ""}`;
+    });
+    return [
+      `Noise-Free Inbox decision report: ${plural(entries.length, "decision")}, script ${GM_info.script.version}.`,
+      "",
+      ...lines,
+      "",
+      "```json",
+      JSON.stringify(entries, null, 2),
+      "```",
+    ].join("\n");
+  }
+
+  async function copyText(text, button, fallbackHost) {
+    const label = button.textContent;
+    try {
+      await navigator.clipboard.writeText(text);
+      button.textContent = "Copied";
+    } catch {
+      const area = document.createElement("textarea");
+      area.className = "tm-log-copy-fallback";
+      area.value = text;
+      area.readOnly = true;
+      fallbackHost.prepend(area);
+      area.select();
+      button.textContent = "Select and copy below";
+    }
+    setTimeout(() => {
+      button.textContent = label;
+    }, 2000);
+  }
+
+  function decisionEntryElement(entry, listHost) {
+    const outcome = OUTCOMES[entry.outcome] || { label: entry.outcome, className: "Label--secondary" };
+    const el = document.createElement("div");
+    el.className = "tm-log-entry";
+
+    const head = document.createElement("div");
+    head.className = "tm-log-entry-head";
+    const badge = document.createElement("span");
+    badge.className = `Label ${outcome.className}`;
+    badge.textContent = outcome.label;
+    const link = document.createElement("a");
+    link.href = entry.url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = entry.key;
+    const title = document.createElement("span");
+    title.className = "tm-log-entry-title";
+    title.textContent = entry.title;
+    const copy = alertButton("Copy", "btn btn-sm", (event) =>
+      copyText(decisionLogText([entry]), event.currentTarget, listHost)
+    );
+    head.append(badge, link, title, copy);
+
+    const summary = document.createElement("div");
+    summary.className = "tm-log-entry-summary";
+    summary.textContent = entry.summary || "No reason was recorded.";
+    const meta = document.createElement("div");
+    meta.className = "tm-log-entry-meta";
+    meta.textContent = [
+      `Checked ${new Date(entry.at).toLocaleString()}`,
+      entry.inboxReason ? `inbox reason: ${entry.inboxReason}` : null,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    el.append(head, summary, meta);
+
+    if (entry.steps?.length || Object.keys(entry.facts || {}).length) {
+      const details = document.createElement("details");
+      const label = document.createElement("summary");
+      label.textContent = "How it decided";
+      const steps = document.createElement("ol");
+      for (const step of entry.steps || []) {
+        const item = document.createElement("li");
+        item.textContent = step;
+        steps.append(item);
+      }
+      const facts = document.createElement("pre");
+      facts.textContent = JSON.stringify(entry.facts || {}, null, 2);
+      details.append(label, steps, facts);
+      el.append(details);
+    }
+    return el;
+  }
+
+  // outcome is an OUTCOMES key, "problems" for anything other than dismissed or kept, or "" for all.
+  function matchesDecisionFilter(entry, query, outcome) {
+    const problem = !["dismissed", "kept"].includes(entry.outcome);
+    if (outcome === "problems" && !problem) return false;
+    if (outcome && outcome !== "problems" && entry.outcome !== outcome) return false;
+    if (!query) return true;
+    const haystack = `${entry.key} ${entry.url} ${entry.title}`.toLowerCase();
+    return query
+      .toLowerCase()
+      .split(/\s+/)
+      .every((word) => haystack.includes(word.replace(/^#/, "")));
+  }
+
+  // Lists the logged decisions, newest filter pass first, so the user can see why a notification
+  // left the inbox and copy the record into a bug report.
+  function openDecisionLog() {
+    document.getElementById(DECISION_DIALOG_ID)?.remove();
+    const dialog = document.createElement("dialog");
+    dialog.id = DECISION_DIALOG_ID;
+
+    const heading = document.createElement("h2");
+    heading.textContent = "Inbox filter decisions";
+    const intro = document.createElement("p");
+    intro.className = "tm-log-intro";
+    intro.textContent =
+      `Every PR the filter checked in the last ${DECISION_LOG_MAX_AGE_MS / 86400000} days, newest first. ` +
+      "If one was dismissed by mistake, copy its entry into a bug report. Copy report copies every " +
+      "decision the filters below leave showing.";
+
+    const controls = document.createElement("div");
+    controls.className = "tm-log-controls";
+    const search = document.createElement("input");
+    search.type = "search";
+    search.className = "form-control input-sm";
+    search.placeholder = "Filter by repo, PR number, or title";
+    const outcome = document.createElement("select");
+    outcome.className = "form-select select-sm";
+    for (const [value, label] of [
+      ["", "All decisions"],
+      ["dismissed", "Dismissed"],
+      ["kept", "Kept"],
+      ["problems", "Problems"],
+    ]) {
+      outcome.append(new Option(label, value));
+    }
+    const list = document.createElement("div");
+    list.className = "tm-log-list";
+    let shown = [];
+    const copyAll = alertButton("Copy report", "btn btn-sm btn-primary", (event) =>
+      copyText(decisionLogText(shown), event.currentTarget, list)
+    );
+    const clear = alertButton("Clear log", "btn btn-sm btn-danger", () => {
+      if (!window.confirm("Delete every logged decision?")) return;
+      GM_deleteValue(DECISION_LOG_KEY);
+      render();
+    });
+    const close = alertButton("Close", "btn btn-sm", () => dialog.close());
+    controls.append(search, outcome, copyAll, clear, close);
+
+    function render() {
+      shown = readDecisionLog()
+        .filter((entry) => matchesDecisionFilter(entry, search.value.trim(), outcome.value))
+        .reverse();
+      list.replaceChildren();
+      if (!shown.length) {
+        list.textContent = "No decisions match.";
+        return;
+      }
+      const runs = new Map();
+      for (const entry of shown) runs.set(entry.run, [...(runs.get(entry.run) || []), entry]);
+      for (const [run, entries] of runs) {
+        const counts = Object.entries(
+          entries.reduce((tally, entry) => {
+            const label = (OUTCOMES[entry.outcome]?.label || entry.outcome).toLowerCase();
+            return { ...tally, [label]: (tally[label] || 0) + 1 };
+          }, {})
+        ).map(([label, count]) => `${label} ${count}`);
+        const group = document.createElement("h3");
+        group.className = "tm-log-run";
+        group.textContent = `Filter pass at ${new Date(run).toLocaleString()} · ${counts.join(", ")}`;
+        list.append(group, ...entries.map((entry) => decisionEntryElement(entry, list)));
+      }
+    }
+
+    search.addEventListener("input", render);
+    outcome.addEventListener("change", render);
+    dialog.addEventListener("close", () => dialog.remove());
+    dialog.append(heading, intro, controls, list);
+    document.body.append(dialog);
+    render();
+    dialog.showModal();
   }
 
   function saveTokenAndRefilter() {
@@ -893,7 +1341,8 @@
           },
     ]);
     const el = filterStatusElement();
-    if (el.querySelector("button")) return;
+    if (el.dataset.statusKey === "token-missing") return;
+    el.dataset.statusKey = "token-missing";
     el.textContent = "Inbox filter idle: no GitHub token. ";
     const button = document.createElement("button");
     button.type = "button";
@@ -903,6 +1352,9 @@
     el.append(button);
   }
 
+  // Returns { noise, detail, steps, facts }. noise: true when the notification can be dismissed.
+  // steps: the reasoning in order, ending with the verdict. facts: what GitHub reported about the PR,
+  // so a surprising verdict can be checked against the data it was based on.
   async function inspectPullNotification(pr, token) {
     const data = await graphql(token, ACTIVITY_QUERY, {
       owner: pr.owner,
@@ -910,17 +1362,36 @@
       number: pr.number,
     });
     const pull = data.repository?.pullRequest;
-    if (!pull) return { noise: false, detail: "missing-pr" };
+    if (!pull) {
+      return { noise: false, detail: "missing-pr", steps: ["Kept: GitHub returned no PR for this number."], facts: {} };
+    }
 
     const login = data.viewer?.login;
     const nodes = (pull.timelineItems?.nodes || []).filter(Boolean);
+    const steps = [];
+    const facts = {
+      viewer: login || null,
+      author: pull.author?.login || null,
+      state: pull.state || null,
+      baseRefName: pull.baseRefName || null,
+      headRefName: pull.headRefName || null,
+      headRefOid: pull.headRefOid || null,
+      timelineItemsRead: nodes.length,
+      olderTimelineItems: Boolean(pull.timelineItems?.pageInfo?.hasPreviousPage),
+    };
+    const truncatedStep = (sinceMs) =>
+      `Kept: the ${plural(nodes.length, "timeline item")} read all come after ${isoTime(sinceMs)}, ` +
+      "and GitHub has older ones, so activity in the window may be missing.";
+
     if (pull.state && pull.state !== "OPEN") {
       const closedAt = Date.parse(pull.closedAt || "") || 0;
-      if (timelineMayBeIncomplete(pull, nodes, closedAt)) return { noise: false, detail: "timeline-truncated" };
-      return {
-        noise: !finishedPullNeedsAttention(pull, nodes, login),
-        detail: pull.state.toLowerCase(),
-      };
+      facts.closedAt = pull.closedAt || null;
+      facts.timeline = nodes.map(describeNode);
+      if (timelineMayBeIncomplete(pull, nodes, closedAt)) {
+        return { noise: false, detail: "timeline-truncated", steps: [truncatedStep(closedAt)], facts };
+      }
+      const noise = !finishedPullNeedsAttention(pull, nodes, login, steps);
+      return { noise, detail: pull.state.toLowerCase(), steps, facts };
     }
     const latestReview = (pull.reviews?.nodes || [])
       .filter((review) => review.author?.login === login && review.state && review.state !== "PENDING")
@@ -930,12 +1401,26 @@
         null
       );
     const latestReviewAt = Date.parse(latestReview?.submittedAt) || 0;
+    facts.yourLatestReview = latestReview
+      ? { state: latestReview.state, submittedAt: latestReview.submittedAt, commit: latestReview.commit?.oid || null }
+      : null;
     const cluster = latestReviewAt ? null : latestCluster(nodes);
-    if (timelineMayBeIncomplete(pull, nodes, latestReviewAt || cluster.sinceMs)) {
-      return { noise: false, detail: "timeline-truncated" };
+    const sinceMs = latestReviewAt || cluster.sinceMs;
+    if (timelineMayBeIncomplete(pull, nodes, sinceMs)) {
+      facts.timeline = nodes.map(describeNode);
+      return { noise: false, detail: "timeline-truncated", steps: [truncatedStep(sinceMs)], facts };
     }
 
     const window = latestReviewAt ? meaningfulNodesSince(nodes, latestReviewAt) : cluster.nodes;
+    facts.window = window.map(describeNode);
+    steps.push(
+      latestReviewAt
+        ? `Judged the activity after your ${latestReview.state.toLowerCase()} review at ${latestReview.submittedAt} ` +
+            `on ${shortOid(latestReview.commit?.oid)}: ${plural(window.length, "item")}.`
+        : "You haven't reviewed this PR, so only the newest burst of activity was judged: " +
+            `items from ${isoTime(latestClusterStart(nodes))} on, plus commits written after ${isoTime(cluster.sinceMs)}. ` +
+            `That's ${plural(window.length, "item")}.`
+    );
     const noise = await isBranchUpdateOnly(pr, token, window, {
       login,
       ownReview: Boolean(latestReviewAt),
@@ -944,15 +1429,9 @@
       baseRefName: pull.baseRefName,
       headRefName: pull.headRefName,
       headRefOid: pull.headRefOid,
+      steps,
     });
-    return {
-      noise,
-      detail: latestReviewAt ? "after-own-review" : "latest-cluster",
-      types: window.map((node) => node.__typename),
-      commits: window
-        .filter((node) => node.__typename === "PullRequestCommit")
-        .map((node) => node.commit?.messageHeadline),
-    };
+    return { noise, detail: latestReviewAt ? "after-own-review" : "latest-cluster", steps, facts };
   }
 
   function notificationRowHost(row) {
@@ -984,9 +1463,60 @@
         const link = row.querySelector("a.notification-list-item-link");
         const pr = parsePrFromHref(link?.getAttribute("href"));
         if (!pr) return null;
-        return { row, pr, key: prKey(pr) };
+        return { row, pr, key: prKey(pr), title: rowTitle(row, link), inboxReason: rowInboxReason(row) };
       })
       .filter(Boolean);
+  }
+
+  function rowTitle(row, link) {
+    const title = row.querySelector(".markdown-title") || link;
+    return String(title?.textContent || "").replace(/\s+/g, " ").trim();
+  }
+
+  // Only elements whose whole text is a known reason count, so a PR title that happens to contain
+  // "comment" isn't mistaken for the reason.
+  function rowInboxReason(row) {
+    for (const el of row.querySelectorAll("span, div")) {
+      if (el.children.length) continue;
+      const text = String(el.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+      if (INBOX_REASONS.includes(text)) return text;
+    }
+    return null;
+  }
+
+  function readDecisionLog() {
+    const log = GM_getValue(DECISION_LOG_KEY, []);
+    return Array.isArray(log) ? log : [];
+  }
+
+  // Appends one decision and drops entries past the age and count limits, oldest first.
+  function appendDecisionLog(entry, now = Date.now()) {
+    const cutoff = now - DECISION_LOG_MAX_AGE_MS;
+    const log = [...readDecisionLog(), entry]
+      .filter((item) => (Date.parse(item?.at) || 0) > cutoff)
+      .slice(-DECISION_LOG_LIMIT);
+    GM_setValue(DECISION_LOG_KEY, log);
+  }
+
+  function logDecision(item, run, outcome, details) {
+    const { owner, repo, number } = item.pr;
+    appendDecisionLog({
+      run,
+      at: new Date().toISOString(),
+      version: GM_info.script.version,
+      key: item.key,
+      url: `https://github.com/${owner}/${repo}/pull/${number}`,
+      title: item.title || "",
+      inboxReason: item.inboxReason || null,
+      outcome,
+      ...details,
+    });
+  }
+
+  // The last step is the verdict, so it doubles as the one-line summary.
+  function decisionDetails(result) {
+    const steps = result.steps || [];
+    return { summary: steps[steps.length - 1] || "", detail: result.detail, steps, facts: result.facts || {} };
   }
 
   // Resolves false when GitHub didn't mark the row done. The row is shown again so a notification
@@ -1015,6 +1545,7 @@
     filterInFlight = true;
     const generation = filterGeneration;
     const superseded = () => generation !== filterGeneration;
+    const run = new Date().toISOString();
     if (!filterRan) setFilterStatus("Inbox filter: checking…");
 
     try {
@@ -1051,6 +1582,9 @@
           keptKeys.add(item.key);
           clearRowSpinner(item.row);
           kept += 1;
+          logDecision(item, run, "not-checked", {
+            summary: "Kept without checking: an earlier check failed in a way every check would.",
+          });
           continue;
         }
 
@@ -1059,18 +1593,26 @@
           const result = await inspectPullNotification(item.pr, token);
           if (superseded()) return;
           console.info(LOG, item.key, result);
+          const details = decisionDetails(result);
           if (!result.noise) {
             keptKeys.add(item.key);
             clearRowSpinner(item.row);
             kept += 1;
+            logDecision(item, run, "kept", details);
             continue;
           }
-          archives.push(dismissInboxRow(item));
+          archives.push(
+            dismissInboxRow(item).then((ok) => {
+              logDecision(item, run, ok ? "dismissed" : "done-failed", details);
+              return ok;
+            })
+          );
         } catch (error) {
           if (superseded()) return;
           console.warn(LOG, "inbox filter failed", item.key, error);
           const kind = error?.kind || "other";
           failures.push({ pr: item.pr, kind, message: shortError(error) });
+          logDecision(item, run, "error", { summary: `Kept: the check failed (${kind}): ${shortError(error)}.` });
           if (kind === "token") tokenRejected = true;
           fatal = FATAL_ERROR_KINDS.has(kind);
           keptKeys.add(item.key);
@@ -1085,7 +1627,7 @@
       kept += archiveFailures;
       const summary = `Inbox filter: dismissed ${dismissed}, kept ${kept}`;
       console.info(LOG, summary, { failures: failures.length, archiveFailures });
-      setFilterStatus(summary);
+      setFilterStatus(summary, { log: true });
       setAlertSections("token", []);
       if (checked) setAlertSections("checks", checkFailureSections(failures));
       if (archives.length) {
@@ -1169,6 +1711,7 @@
   }
 
   GM_registerMenuCommand("Set GitHub token", saveTokenAndRefilter);
+  GM_registerMenuCommand("Show decision log", openDecisionLog);
 
   const observer = new MutationObserver(scheduleMount);
   observer.observe(document.documentElement, { childList: true, subtree: true });

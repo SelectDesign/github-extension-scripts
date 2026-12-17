@@ -82,6 +82,19 @@ The token can't approve, merge, push, comment, or change anything.
 - The browser console (Cmd+Option+J on a Mac) shows one `[noise-free-inbox]` line per PR, with
   `noise: true` for dismissed rows and `noise: false` for kept ones.
 
+### See why a notification was dismissed
+
+Click `dismissed N, kept N` in the status line, or choose **Show decision log** in the Tampermonkey
+menu. The log lists every PR the script checked in the last 14 days, grouped by filter pass, with the
+reason for each decision. Open **How it decided** on an entry to see each step and the PR data it was
+based on: your latest review, the activity it judged, and the commits it compared.
+
+If a notification was dismissed by mistake, type its PR number in the filter box, click **Copy**,
+and paste the result into an issue. **Copy report** copies every entry the filters leave showing.
+
+The log stays in the script's Tampermonkey storage in your browser and is never sent anywhere. It
+holds PR titles, logins, and commit titles. **Clear log** deletes it.
+
 ### Troubleshooting
 
 | What you see | What it means |

@@ -13,10 +13,13 @@ const vm = require("node:vm");
 
 const SCRIPT_PATH = path.join(__dirname, "..", "github-noise-free-inbox.user.js");
 const EXPORTED = [
+  "appendDecisionLog",
   "checkFailureSections",
   "dismissInboxRow",
   "inspectPullNotification",
   "isMergeFromOtherBranchMessage",
+  "matchesDecisionFilter",
+  "readDecisionLog",
   "referencedPullNumber",
   "viewerApprovedFinalHead",
 ];
@@ -683,4 +686,77 @@ test("dismisses comments I already replied to after the merge", async () => {
     comment(VIEWER, "No, unrelated", { at: LATER }),
   ];
   assert.equal(await verdict(mergedPull({ timeline })), true);
+});
+
+// The decision log shows the steps to the user, and the last step is the one-line summary, so every
+// verdict must end with a step that says Kept or Dismissible.
+async function inspect(responder) {
+  return loadScript(responder).inspectPullNotification(PR, "token");
+}
+
+test("explains a kept commit with the commit that needs review", async () => {
+  const result = await inspect(graphqlResponder({ main: activity({ timeline: [commitNode("c1", "Fix the bug")] }) }));
+  assert.equal(result.noise, false);
+  assert.match(result.steps.at(-1), /^Kept: these commits aren't from a sub-PR you approved: c1 "Fix the bug"/);
+  assert.equal(result.facts.yourLatestReview.state, "APPROVED");
+  assert.equal(result.facts.yourLatestReview.submittedAt, REVIEWED_AT);
+  assert.match(result.facts.window[0], /^commit c1 "Fix the bug"/);
+});
+
+test("explains a dismissal by naming the approved sub-PR", async () => {
+  const main = activity({ timeline: [commitNode("s1", "Add widget (#42)")] });
+  const child = { data: { repository: { p0: childPull() } } };
+  const result = await inspect(graphqlResponder({ main, child }));
+  assert.equal(result.noise, true);
+  assert.ok(result.steps.includes("#42: you approved its final head, so its commits count as reviewed."));
+  assert.equal(result.steps.at(-1), "Dismissible: every new commit came from a sub-PR you approved.");
+});
+
+test("explains a kept comment by describing it", async () => {
+  const timeline = [{ __typename: "IssueComment", createdAt: AFTER_REVIEW, author: { login: "teammate" } }];
+  const result = await inspect(graphqlResponder({ main: activity({ timeline }) }));
+  assert.equal(result.steps.at(-1), "Kept: comment by teammate (2026-01-02T00:00:00.000Z) needs your attention.");
+});
+
+test("explains a merged PR dismissal", async () => {
+  const result = await inspect(mergedPull({ timeline: [comment("teammate", "Thanks all")] }));
+  assert.equal(result.noise, true);
+  assert.equal(
+    result.steps.at(-1),
+    "Dismissible: the PR was merged at 2026-01-03T00:00:00.000Z. No comment since then needs you " +
+      "(on a PR you didn't write, only an @-mention of you counts)."
+  );
+});
+
+test("keeps the decision log within its age and size limits", () => {
+  const store = new Map();
+  const { appendDecisionLog, readDecisionLog } = loadScript(undefined, store);
+  const now = Date.parse("2026-02-01T00:00:00Z");
+  appendDecisionLog({ key: "old", at: "2026-01-01T00:00:00Z" }, now);
+  appendDecisionLog({ key: "recent", at: "2026-01-31T00:00:00Z" }, now);
+  assert.deepEqual(Array.from(readDecisionLog(), (entry) => entry.key), ["recent"]);
+
+  for (let index = 0; index < 305; index += 1) {
+    appendDecisionLog({ key: `pr-${index}`, at: "2026-01-31T00:00:00Z" }, now);
+  }
+  const log = readDecisionLog();
+  assert.equal(log.length, 300);
+  assert.equal(log[0].key, "pr-5");
+  assert.equal(log.at(-1).key, "pr-304");
+});
+
+test("filters logged decisions by PR, title words, and outcome", () => {
+  const { matchesDecisionFilter } = loadScript();
+  const entry = {
+    key: "SelectDesign/rta-api#4913",
+    url: "https://github.com/SelectDesign/rta-api/pull/4913",
+    title: "Adds budget exports",
+    outcome: "dismissed",
+  };
+  assert.equal(matchesDecisionFilter(entry, "#4913", ""), true);
+  assert.equal(matchesDecisionFilter(entry, "rta-api budget", "dismissed"), true);
+  assert.equal(matchesDecisionFilter(entry, "4914", ""), false);
+  assert.equal(matchesDecisionFilter(entry, "", "kept"), false);
+  assert.equal(matchesDecisionFilter(entry, "", "problems"), false);
+  assert.equal(matchesDecisionFilter({ ...entry, outcome: "done-failed" }, "", "problems"), true);
 });
