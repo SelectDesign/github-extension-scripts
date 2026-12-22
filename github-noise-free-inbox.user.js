@@ -376,6 +376,11 @@
   // notification that comes back with new activity is checked again instead of dismissed unseen.
   const keptKeys = new Set();
   let previousVisibleKeys = new Set();
+  // PRs whose check failed, mapped to { pr, kind, message }, and PRs whose Done request GitHub
+  // refused. Those rows are kept and not checked again, so their alerts last until the row leaves
+  // the page or a later check of it succeeds, not just until the next pass.
+  const checkFailures = new Map();
+  const archiveFailureKeys = new Set();
   // Alert sections by source: "token" (none saved), "checks" (PR checks that failed), and "archive"
   // (Done requests GitHub refused). Each source replaces its own sections after every run.
   const alertSections = new Map();
@@ -1700,6 +1705,12 @@
         if (!previousVisibleKeys.has(key)) keptKeys.delete(key);
       }
       previousVisibleKeys = visibleKeys;
+      for (const key of [...checkFailures.keys()]) {
+        if (!visibleKeys.has(key)) checkFailures.delete(key);
+      }
+      for (const key of [...archiveFailureKeys]) {
+        if (!visibleKeys.has(key)) archiveFailureKeys.delete(key);
+      }
       const candidates = [];
       const seen = new Set();
 
@@ -1713,7 +1724,6 @@
       let checked = 0;
       let unchanged = 0;
       let fatal = false;
-      const failures = [];
       const archives = [];
       const keptCache = readKeptCache();
       for (const item of candidates) {
@@ -1752,6 +1762,7 @@
           const result = await inspectPullNotification(item.pr, token);
           if (superseded()) return;
           console.info(LOG, item.key, result);
+          checkFailures.delete(item.key);
           const details = { ...decisionDetails(result), ...timing() };
           if (!result.noise) {
             keptKeys.add(item.key);
@@ -1764,6 +1775,8 @@
           const doneStarted = performance.now();
           archives.push(
             dismissInboxRow(item).then((ok) => {
+              if (ok) archiveFailureKeys.delete(item.key);
+              else archiveFailureKeys.add(item.key);
               const doneMs = Math.round(performance.now() - doneStarted);
               logWriteMs += logDecision(item, run, ok ? "dismissed" : "done-failed", { ...details, doneMs });
               return ok;
@@ -1773,7 +1786,7 @@
           if (superseded()) return;
           console.warn(LOG, "inbox filter failed", item.key, error);
           const kind = error?.kind || "other";
-          failures.push({ pr: item.pr, kind, message: shortError(error) });
+          checkFailures.set(item.key, { pr: item.pr, kind, message: shortError(error) });
           logWriteMs += logDecision(item, run, "error", {
             summary: `Kept: the check failed (${kind}): ${shortError(error)}.`,
             ...timing(),
@@ -1792,7 +1805,7 @@
       kept += archiveFailures;
       const skipped = unchanged ? ` (${unchanged} unchanged since the last check)` : "";
       const summary = `Inbox filter: dismissed ${dismissed}, kept ${kept}${skipped}`;
-      console.info(LOG, summary, { failures: failures.length, archiveFailures });
+      console.info(LOG, summary, { failures: checkFailures.size, archiveFailures });
       if (checked) {
         const log = readDecisionLog();
         savePassStats({
@@ -1807,22 +1820,20 @@
       }
       setFilterStatus(summary, { log: true });
       setAlertSections("token", []);
-      if (checked) setAlertSections("checks", checkFailureSections(failures));
-      if (archives.length) {
-        setAlertSections(
-          "archive",
-          archiveFailures
-            ? [
-                {
-                  signature: "archive",
-                  title: `${plural(archiveFailures, "notification")} couldn't be marked done`,
-                  body: "They're back in your list. If this keeps happening, GitHub may have changed its inbox page.",
-                  link: REPORT_LINK,
-                },
-              ]
-            : []
-        );
-      }
+      setAlertSections("checks", checkFailureSections([...checkFailures.values()]));
+      setAlertSections(
+        "archive",
+        archiveFailureKeys.size
+          ? [
+              {
+                signature: "archive",
+                title: `${plural(archiveFailureKeys.size, "notification")} couldn't be marked done`,
+                body: "They're back in your list. If this keeps happening, GitHub may have changed its inbox page.",
+                link: REPORT_LINK,
+              },
+            ]
+          : []
+      );
       filterRan = true;
     } catch (error) {
       if (superseded()) return;
@@ -1854,6 +1865,8 @@
     filterInFlight = false;
     keptKeys.clear();
     previousVisibleKeys = new Set();
+    checkFailures.clear();
+    archiveFailureKeys.clear();
     if (!alertSections.size) return;
     alertSections.clear();
     renderAlert();
