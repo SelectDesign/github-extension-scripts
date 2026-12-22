@@ -52,6 +52,9 @@
   "use strict";
 
   const TOKEN_KEY = "githubToken";
+  // GM_xmlhttpRequest never times out on its own. Checks run one at a time, so a request that never
+  // returns would stall every check after it with no alert.
+  const REQUEST_TIMEOUT_MS = 30 * 1000;
   const FILTERED_ATTR = "data-tm-base-update";
   const FILTER_STATUS_ID = "tm-inbox-filter-status";
   const ROW_SPINNER_CLASS = "tm-inbox-filter-spinner";
@@ -461,6 +464,7 @@
           "X-GitHub-Api-Version": "2022-11-28",
         },
         data: body ? JSON.stringify(body) : undefined,
+        timeout: REQUEST_TIMEOUT_MS,
         onload(response) {
           let payload = null;
           try {

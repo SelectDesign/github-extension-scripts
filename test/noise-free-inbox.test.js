@@ -45,8 +45,9 @@ function scriptSourceWithExports() {
     .replace(closing, `  scheduleMount();\n  return { ${EXPORTED.join(", ")} };\n})();`);
 }
 
-// respond(method, url, body) returns the fake GitHub response payload, or { status, payload }.
-// store holds Tampermonkey's saved values, so a test can check what the script saved or deleted.
+// respond(method, url, body) returns the fake GitHub response payload, or { status, payload }, or
+// { timedOut: true } to fire the request's timeout. A request without a timeout fails the test,
+// since GM_xmlhttpRequest would wait forever. store holds Tampermonkey's saved values, so a test can check what the script saved or deleted.
 function loadScript(respond = () => ({}), store = new Map()) {
   const context = {
     console: { info() {}, warn() {}, debug() {}, error() {} },
@@ -57,9 +58,14 @@ function loadScript(respond = () => ({}), store = new Map()) {
     GM_deleteValue: (key) => store.delete(key),
     GM_registerMenuCommand() {},
     GM_xmlhttpRequest(request) {
+      if (!(request.timeout > 0)) throw new Error(`Request without a timeout: ${request.url}`);
       setImmediate(() => {
         const body = request.data ? JSON.parse(request.data) : null;
         const result = respond(request.method, request.url, body) || {};
+        if (result.timedOut) {
+          request.ontimeout();
+          return;
+        }
         const status = result.status || 200;
         const payload = "payload" in result ? result.payload : result;
         request.onload({ status, responseText: JSON.stringify(payload) });
@@ -590,6 +596,11 @@ test("rejects when GitHub refuses the PR query, so the caller keeps the notifica
     kind: "permission",
     message: /Resource not accessible/,
   });
+});
+
+test("fails the check when GitHub stops responding, so the pass moves on", async () => {
+  const script = loadScript(() => ({ timedOut: true }));
+  await assert.rejects(script.inspectPullNotification(PR, "token"), { message: "GitHub API timed out" });
 });
 
 test("labels a rejected token so the alert can ask for a new one", async () => {
