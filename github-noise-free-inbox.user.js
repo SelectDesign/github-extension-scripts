@@ -168,16 +168,17 @@
                 beforeCommit { oid }
                 afterCommit { oid }
               }
-              ... on IssueComment { createdAt body author { __typename login } }
+              ... on IssueComment { createdAt lastEditedAt body author { __typename login } }
               ... on PullRequestReview {
                 createdAt
                 submittedAt
+                lastEditedAt
                 state
                 body
                 author { __typename login }
                 comments(first: 30) {
                   totalCount
-                  nodes { createdAt publishedAt body author { __typename login } }
+                  nodes { createdAt publishedAt lastEditedAt body author { __typename login } }
                 }
               }
               ... on ReadyForReviewEvent { createdAt }
@@ -942,12 +943,15 @@
     return allCovered(commits, covered, note);
   }
 
-  // Conversation comments, review summaries, and inline review comments, in one list.
+  // Conversation comments, review summaries, and inline review comments, in one list. at is when the
+  // comment was posted. latestAt is when it was last posted or edited: GitHub notifies someone an
+  // edit newly @-mentions, so an edit can be the activity the notification is about.
   function discussionComments(nodes) {
     const comments = [];
     const add = (comment) => {
       const at = nodeTime(comment);
-      if (at) comments.push({ at, body: String(comment.body || ""), author: comment.author });
+      const latestAt = Math.max(at, Date.parse(comment.lastEditedAt || "") || 0);
+      if (at) comments.push({ at, latestAt, body: String(comment.body || ""), author: comment.author });
     };
     for (const node of nodes) {
       if (node.__typename === "IssueComment") add(node);
@@ -964,8 +968,9 @@
 
   // A merged or closed PR needs nothing from you, and neither does discussion after it closed, with
   // two exceptions: a comment that @-mentions you, and a comment from a person on a PR you wrote.
-  // Bot comments, like deploy notices, never count. Comments posted before your own latest comment
-  // after closing count as seen. Team mentions are not detected, because reading the viewer's teams
+  // Bot comments, like deploy notices, never count. A comment edited after closing counts from its
+  // edit, since the edit may be what added the mention. Comments posted or edited before your own
+  // latest comment after closing count as seen. Team mentions are not detected, because reading the viewer's teams
   // needs an org permission the token does not have. A review posted after closing with more inline
   // comments than the query returns always needs attention, since the unread ones could mention you.
   // A merged PR that still requests your review is kept too. The author merged after someone else
@@ -994,14 +999,14 @@
       steps.push(`Kept: ${describeNode(reviewCutOff)} came after the PR was ${state}, with more inline comments than were read.`);
       return true;
     }
-    const comments = discussionComments(nodes).filter((comment) => comment.at > closedAt);
+    const comments = discussionComments(nodes).filter((comment) => comment.latestAt > closedAt);
     const repliedAt = Math.max(
       0,
       ...comments.filter((comment) => comment.author?.login === login).map((comment) => comment.at)
     );
     const needsYou = comments.find(
       (comment) =>
-        comment.at > repliedAt &&
+        comment.latestAt > repliedAt &&
         comment.author?.login &&
         comment.author.login !== login &&
         comment.author.__typename !== "Bot" &&
@@ -1009,7 +1014,7 @@
     );
     if (needsYou) {
       const what = ownPr ? "commented on your PR" : "mentioned you";
-      steps.push(`Kept: ${needsYou.author.login} ${what} at ${isoTime(needsYou.at)}, after it was ${state}.`);
+      steps.push(`Kept: ${needsYou.author.login} ${what} at ${isoTime(needsYou.latestAt)}, after it was ${state}.`);
       return true;
     }
     steps.push(

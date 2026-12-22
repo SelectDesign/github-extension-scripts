@@ -837,6 +837,17 @@ test("dismisses a bot comment after my own PR merged", async () => {
   assert.equal(await verdict(mergedPull({ author: VIEWER, timeline })), true);
 });
 
+test("keeps a comment from before the merge that was edited afterwards to mention me", async () => {
+  const edited = { ...comment("teammate", "@reviewer did this break staging?", { at: AFTER_REVIEW }), lastEditedAt: AFTER_CLOSE };
+  assert.equal(await verdict(mergedPull({ timeline: [edited] })), false);
+});
+
+test("dismisses a mention edited in before my reply after the merge", async () => {
+  const edited = { ...comment("teammate", "@reviewer did this break staging?", { at: AFTER_REVIEW }), lastEditedAt: AFTER_CLOSE };
+  const timeline = [edited, comment(VIEWER, "No, unrelated", { at: LATER })];
+  assert.equal(await verdict(mergedPull({ timeline })), true);
+});
+
 test("dismisses comments I already replied to after the merge", async () => {
   const timeline = [
     comment("teammate", "@reviewer did this break staging?"),
