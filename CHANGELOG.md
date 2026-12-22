@@ -15,6 +15,8 @@ earlier copy by hand, delete it from the Tampermonkey dashboard first so you don
   the PR's branch.
 - Keeps notifications on merged or closed PRs when someone @-mentions you afterwards, or when a person
   comments on your own PR after it closes. Earlier versions dismissed every merged or closed PR.
+- Keeps a merged PR that was still waiting on your review, so a PR merged after someone else's
+  approval doesn't leave your inbox before you've seen it.
 - Shows an alert over the inbox when the script can't do its job: no token, a rejected token, PRs it
   couldn't check, or notifications GitHub wouldn't mark done. Earlier versions only logged these to
   the browser console. You can dismiss the alert for a day.

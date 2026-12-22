@@ -24,6 +24,7 @@
 // when you have not reviewed the PR):
 // - Merged and closed PRs are marked done, unless after closing someone @-mentioned you, or a person
 //   (not a bot) commented on a PR you wrote. Replying after closing counts as having seen them.
+//   A PR merged while your review was still requested also stays, since you never saw it.
 // - Code is compared with the commit you last reviewed. When you have not reviewed the PR, it is
 //   compared with the head before the first force push in the newest burst, if there was one.
 // - Rebases are ignored: the PR's own diff is identical before and after.
@@ -942,10 +943,17 @@
   // after closing count as seen. Team mentions are not detected, because reading the viewer's teams
   // needs an org permission the token does not have. A review posted after closing with more inline
   // comments than the query returns always needs attention, since the unread ones could mention you.
+  // A merged PR that still requests your review is kept too. The author merged after someone else
+  // approved, before you got to it, and you may still want to read what landed. A closed, unmerged
+  // PR is dismissed even then, since nothing landed to read.
   function finishedPullNeedsAttention(pull, nodes, login, steps = []) {
     const state = String(pull.state || "").toLowerCase();
     if (!login) {
       steps.push("Kept: GitHub didn't say who you are, so mentions can't be checked.");
+      return true;
+    }
+    if (pull.state === "MERGED" && viewerReviewRequested(pull, login)) {
+      steps.push("Kept: the PR was merged while your review was still requested, so you haven't seen it yet.");
       return true;
     }
     const ownPr = pull.author?.login === login;
@@ -1457,6 +1465,7 @@
     if (pull.state && pull.state !== "OPEN") {
       const closedAt = Date.parse(pull.closedAt || "") || 0;
       facts.closedAt = pull.closedAt || null;
+      facts.yourReviewRequested = viewerReviewRequested(pull, login);
       facts.timeline = nodes.map(describeNode);
       if (timelineMayBeIncomplete(pull, nodes, closedAt)) {
         return { noise: false, detail: "timeline-truncated", steps: [truncatedStep(closedAt)], facts };

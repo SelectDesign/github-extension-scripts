@@ -21,7 +21,8 @@ It dismisses a notification when the only new activity is:
 - **The PR was merged or closed**, and nobody needs you since. The notification stays when, after
   the PR closed, someone @-mentioned you, or a person commented on a PR you wrote. Bot comments,
   like deploy notices, don't count. If you replied after the PR closed, comments before your reply
-  count as seen.
+  count as seen. A PR that was merged while your review was still requested also stays, for
+  example when the author merged after another reviewer approved and before you looked.
 - **Another branch was merged into the PR branch**, like `Merge branch 'main' into my-feature`.
 - **A force push that only rebased the PR.** The PR's own diff is identical before and after.
 - **Sub-PRs you already approved were merged into this PR's branch.** For example, a feature branch

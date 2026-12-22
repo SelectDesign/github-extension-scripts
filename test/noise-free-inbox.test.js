@@ -676,14 +676,32 @@ const comment = (login, body, { at = AFTER_CLOSE, type = "User" } = {}) => ({
   author: { __typename: type, login },
 });
 
-function mergedPull({ author = "author", timeline = [], truncated = false } = {}) {
-  const main = activity({ author, timeline, truncated });
-  Object.assign(main.data.repository.pullRequest, { state: "MERGED", closedAt: CLOSED_AT });
+function mergedPull({ author = "author", timeline = [], truncated = false, requested = [], state = "MERGED" } = {}) {
+  const main = activity({ author, timeline, truncated, requested });
+  Object.assign(main.data.repository.pullRequest, { state, closedAt: CLOSED_AT });
   return graphqlResponder({ main });
 }
 
 test("dismisses a merged PR with no comments after the merge", async () => {
   assert.equal(await verdict(mergedPull()), true);
+});
+
+test("keeps a PR merged before I got to my requested review", async () => {
+  const result = await inspect(mergedPull({ requested: ["teammate", VIEWER] }));
+  assert.equal(result.noise, false);
+  assert.equal(result.facts.yourReviewRequested, true);
+  assert.equal(
+    result.steps.at(-1),
+    "Kept: the PR was merged while your review was still requested, so you haven't seen it yet."
+  );
+});
+
+test("dismisses a merged PR when only someone else's review is still requested", async () => {
+  assert.equal(await verdict(mergedPull({ requested: ["teammate"] })), true);
+});
+
+test("dismisses a PR closed without merging even while my review is requested", async () => {
+  assert.equal(await verdict(mergedPull({ requested: [VIEWER], state: "CLOSED" })), true);
 });
 
 test("dismisses a comment after the merge that doesn't mention me on a PR I reviewed", async () => {
