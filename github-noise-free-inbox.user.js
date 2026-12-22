@@ -780,15 +780,17 @@
   }
 
   // What the PR changed in one file, so a rebase onto upstream edits elsewhere in the same file still
-  // compares equal. The file's sha would not: it hashes the whole file. The patch's "@@" hunk headers
-  // are dropped because their line numbers shift when upstream adds or removes lines above. Context
-  // lines stay, so an upstream edit right next to the PR's change still counts as different. GitHub
-  // leaves out the patch for binary and very large files, and those fall back to the file's sha.
+  // compares equal. The file's sha would not: it hashes the whole file. Line numbers are dropped from
+  // the patch's "@@ -10,3 +10,4 @@ def foo" hunk headers, because they shift when upstream adds or
+  // removes lines above. The enclosing function name after them stays, so an edit moved between two
+  // identical sections under different functions still counts as different. Context lines stay too,
+  // so an upstream edit right next to the PR's change counts as different. GitHub leaves out the
+  // patch for binary and very large files, and those fall back to the file's sha.
   function fileChange(file) {
     if (typeof file.patch !== "string") return `sha:${file.sha}`;
     const hunks = file.patch
       .split("\n")
-      .map((line) => (line.startsWith("@@") ? "@@" : line))
+      .map((line) => line.replace(/^@@ -[\d,]+ \+[\d,]+ @@/, "@@"))
       .join("\n");
     return `patch:${JSON.stringify(hunks)}`;
   }
