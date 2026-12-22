@@ -18,7 +18,9 @@ const EXPORTED = [
   "checkFailureSections",
   "dismissInboxRow",
   "inspectPullNotification",
+  "isKept",
   "isMergeFromOtherBranchMessage",
+  "keep",
   "matchesDecisionFilter",
   "readDecisionLog",
   "readKeptCache",
@@ -639,6 +641,15 @@ test("restores a row GitHub didn't mark done, without its spinner, so a later pa
   assert.equal(row.hidden, false);
   assert.equal(attributes.size, 0);
   assert.equal(spinnerRemoved, true);
+});
+
+test("checks a kept row again when GitHub re-renders it with a newer time", () => {
+  const { isKept, keep } = loadScript();
+  const row = { key: "SelectDesign/rta-api#100", updatedAt: "2026-01-02T00:00:00Z" };
+  keep(row);
+  assert.equal(isKept(row), true);
+  assert.equal(isKept({ ...row, updatedAt: "2026-01-03T00:00:00Z" }), false);
+  assert.equal(isKept({ ...row, key: "SelectDesign/rta-api#101" }), false);
 });
 
 test("groups failed checks into one alert section per kind, naming the repos", () => {

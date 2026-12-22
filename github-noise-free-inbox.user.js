@@ -372,9 +372,11 @@
   // (by a new token or by leaving the inbox) and stops without touching shared state.
   let filterGeneration = 0;
   let filterRan = false;
-  // PRs checked and kept while their row stays on the page. Dismissed PRs are not remembered, so a
-  // notification that comes back with new activity is checked again instead of dismissed unseen.
-  const keptKeys = new Set();
+  // PRs checked and kept while their row stays on the page, mapped to the row's updated time when it
+  // was kept. GitHub can re-render the list without leaving the inbox, so a row whose time changed
+  // has new activity and is checked again. Dismissed PRs are not remembered, so a notification that
+  // comes back with new activity is checked again instead of dismissed unseen.
+  const keptRows = new Map();
   let previousVisibleKeys = new Set();
   // PRs whose check failed, mapped to { pr, kind, message }, and PRs whose Done request GitHub
   // refused. Those rows are kept and not checked again, so their alerts last until the row leaves
@@ -1669,7 +1671,16 @@
   // Resolves false when GitHub didn't mark the row done. The row is shown again so a notification
   // never disappears from view while still being in the inbox. Its PR counts as kept, so the filter
   // doesn't retry the Done request on every pass. Saving a token or reloading the page tries again.
-  async function dismissInboxRow({ row, key }) {
+  function isKept(item) {
+    return keptRows.has(item.key) && keptRows.get(item.key) === item.updatedAt;
+  }
+
+  function keep(item) {
+    keptRows.set(item.key, item.updatedAt);
+  }
+
+  async function dismissInboxRow(item) {
+    const { row } = item;
     if (!row || row.getAttribute(FILTERED_ATTR)) return true;
     row.setAttribute(FILTERED_ATTR, "1");
     row.hidden = true;
@@ -1677,7 +1688,7 @@
     row.removeAttribute(FILTERED_ATTR);
     row.hidden = false;
     clearRowSpinner(row);
-    keptKeys.add(key);
+    keep(item);
     return false;
   }
 
@@ -1702,7 +1713,7 @@
       const rows = notificationPrRows();
       const visibleKeys = new Set(rows.map((item) => item.key));
       for (const key of visibleKeys) {
-        if (!previousVisibleKeys.has(key)) keptKeys.delete(key);
+        if (!previousVisibleKeys.has(key)) keptRows.delete(key);
       }
       previousVisibleKeys = visibleKeys;
       for (const key of [...checkFailures.keys()]) {
@@ -1727,22 +1738,22 @@
       const archives = [];
       const keptCache = readKeptCache();
       for (const item of candidates) {
-        if (keptKeys.has(item.key)) continue;
+        if (isKept(item)) continue;
         if (cachedKeep(keptCache, item.key, item.updatedAt)) {
-          keptKeys.add(item.key);
+          keep(item);
           unchanged += 1;
           continue;
         }
         showRowSpinner(item.row);
       }
       for (const item of candidates) {
-        if (keptKeys.has(item.key)) {
+        if (isKept(item)) {
           clearRowSpinner(item.row);
           kept += 1;
           continue;
         }
         if (fatal) {
-          keptKeys.add(item.key);
+          keep(item);
           clearRowSpinner(item.row);
           kept += 1;
           logWriteMs += logDecision(item, run, "not-checked", {
@@ -1765,7 +1776,7 @@
           checkFailures.delete(item.key);
           const details = { ...decisionDetails(result), ...timing() };
           if (!result.noise) {
-            keptKeys.add(item.key);
+            keep(item);
             clearRowSpinner(item.row);
             kept += 1;
             logWriteMs += logDecision(item, run, "kept", details);
@@ -1793,7 +1804,7 @@
           });
           if (kind === "token") tokenRejected = true;
           fatal = FATAL_ERROR_KINDS.has(kind);
-          keptKeys.add(item.key);
+          keep(item);
           clearRowSpinner(item.row);
           kept += 1;
         }
@@ -1854,7 +1865,7 @@
 
   function hasUncheckedInboxRows() {
     return notificationPrRows().some(
-      (item) => !previousVisibleKeys.has(item.key) || !keptKeys.has(item.key)
+      (item) => !previousVisibleKeys.has(item.key) || !isKept(item)
     );
   }
 
@@ -1863,7 +1874,7 @@
     filterRan = false;
     filterQueued = false;
     filterInFlight = false;
-    keptKeys.clear();
+    keptRows.clear();
     previousVisibleKeys = new Set();
     checkFailures.clear();
     archiveFailureKeys.clear();
