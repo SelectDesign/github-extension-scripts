@@ -52,8 +52,9 @@
   "use strict";
 
   const TOKEN_KEY = "githubToken";
-  // GM_xmlhttpRequest never times out on its own. Checks run one at a time, so a request that never
-  // returns would stall every check after it with no alert.
+  // Neither GM_xmlhttpRequest nor fetch times out on its own. Checks run one at a time, and a pass
+  // waits for its Done requests, so a request that never returns would stall every check after it
+  // with no alert.
   const REQUEST_TIMEOUT_MS = 30 * 1000;
   const FILTERED_ATTR = "data-tm-base-update";
   const FILTER_STATUS_ID = "tm-inbox-filter-status";
@@ -569,6 +570,7 @@
           Accept: "text/html",
           "X-Requested-With": "XMLHttpRequest",
         },
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
       if (!response.ok) console.warn(LOG, "archive failed", response.status);
       return response.ok;

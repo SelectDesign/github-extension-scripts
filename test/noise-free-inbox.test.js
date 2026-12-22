@@ -50,7 +50,8 @@ function scriptSourceWithExports() {
 // respond(method, url, body) returns the fake GitHub response payload, or { status, payload }, or
 // { timedOut: true } to fire the request's timeout. A request without a timeout fails the test,
 // since GM_xmlhttpRequest would wait forever. store holds Tampermonkey's saved values, so a test can check what the script saved or deleted.
-function loadScript(respond = () => ({}), store = new Map()) {
+// globals adds or replaces browser globals, such as fetch.
+function loadScript(respond = () => ({}), store = new Map(), globals = {}) {
   const context = {
     console: { info() {}, warn() {}, debug() {}, error() {} },
     GM_info: { script: { version: "test" } },
@@ -87,6 +88,7 @@ function loadScript(respond = () => ({}), store = new Map()) {
       querySelectorAll: () => [],
       getElementById: () => null,
     },
+    ...globals,
   };
   vm.createContext(context);
   vm.runInContext(scriptSourceWithExports(), context);
@@ -672,6 +674,38 @@ test("restores a row GitHub didn't mark done, without its spinner, so a later pa
   assert.equal(row.hidden, false);
   assert.equal(attributes.size, 0);
   assert.equal(spinnerRemoved, true);
+});
+
+test("gives up on a Done request that never finishes and shows the row again", async () => {
+  // A fetch that only settles when its signal aborts, as a stalled connection would.
+  const fetch = (url, { signal }) =>
+    new Promise((resolve, reject) => {
+      if (!signal) throw new Error("Done request without a timeout");
+      signal.addEventListener("abort", () => reject(signal.reason));
+    });
+  // Node's own AbortSignal.timeout doesn't keep the process alive, so the test runner would cancel
+  // the test before it fired. An ordinary timer does.
+  const timeout = () => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new Error("timed out")), 1);
+    return controller.signal;
+  };
+  const { dismissInboxRow } = loadScript(undefined, undefined, {
+    fetch,
+    FormData: class {},
+    AbortSignal: { timeout },
+  });
+  const attributes = new Map();
+  const form = { getAttribute: (name) => (name === "action" ? "/notifications/beta/archive" : null) };
+  const row = {
+    hidden: false,
+    getAttribute: (name) => attributes.get(name) ?? null,
+    setAttribute: (name, value) => attributes.set(name, value),
+    removeAttribute: (name) => attributes.delete(name),
+    querySelector: (selector) => (selector.includes("archive") ? form : null),
+  };
+  assert.equal(await dismissInboxRow({ row, key: "SelectDesign/rta-api#100" }), false);
+  assert.equal(row.hidden, false);
 });
 
 test("checks a kept row again when GitHub re-renders it with a newer time", () => {
