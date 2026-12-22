@@ -1264,8 +1264,10 @@
     dialog.showModal();
   }
 
+  // Cancel leaves everything as it was. Saving an empty token deletes it, which also has to stop a
+  // pass still running with the old one.
   function saveTokenAndRefilter() {
-    if (!promptForToken(storedToken())) return;
+    if (promptForToken(storedToken()) === null) return;
     tokenRejected = false;
     resetInboxFilterState();
     scheduleInboxFilter();
