@@ -1,0 +1,34 @@
+name: check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  # The job id is the required status check on main's branch protection. Renaming it requires
+  # updating that rule, or every PR will wait on a check that never reports.
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      # Pinned to a commit so a moved tag cannot change what runs here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check script metadata, permissions, syntax, and version bumps
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ -n "$BASE_REF" ]; then
+            node bin/check-userscripts.js --base "origin/$BASE_REF"
+          else
+            node bin/check-userscripts.js
+          fi
+
+      - name: Unit tests
+        run: node --test test/noise-free-inbox.test.js
