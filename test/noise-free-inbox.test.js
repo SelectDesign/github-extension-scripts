@@ -369,6 +369,37 @@ test("dismisses a force push that only rebased the PR", async () => {
   assert.equal(await verdict(compareResponder(diffs, main)), true);
 });
 
+// Gives every file in a compare response its whole-file sha and the PR's patch. widgetPatch's start
+// line moves when upstream adds lines above the PR's change.
+const withPatch = (diff, sha, patch) => ({
+  ...diff,
+  files: diff.files.map((file) => ({ ...file, sha, patch })),
+});
+const widgetPatch = (start, added = "+  def widget, do: :ok") =>
+  `@@ -${start},3 +${start},4 @@ defmodule App do\n   use App.Web\n${added}\n \n   def other, do: :ok`;
+
+test("dismisses a rebase onto upstream edits elsewhere in the same file", async () => {
+  const main = activity({ timeline: [forcePush("b1", "a1")], headRefOid: "a1" });
+  const diffs = {
+    "main...b1": withPatch(pullDiff("f1", [["b1", "Add widget"]]), "f1", widgetPatch(10)),
+    "main...a1": withPatch(pullDiff("f1", [["a1", "Add widget"]]), "f2", widgetPatch(14)),
+  };
+  assert.equal(await verdict(compareResponder(diffs, main)), true);
+});
+
+test("keeps a force push that changed the PR's lines in a file", async () => {
+  const main = activity({ timeline: [forcePush("b1", "a1")], headRefOid: "a1" });
+  const diffs = {
+    "main...b1": withPatch(pullDiff("f1", [["b1", "Add widget"]]), "f1", widgetPatch(10)),
+    "main...a1": withPatch(
+      pullDiff("f1", [["a1", "Add widget"]]),
+      "f2",
+      widgetPatch(10, "+  def widget, do: :error")
+    ),
+  };
+  assert.equal(await verdict(compareResponder(diffs, main)), false);
+});
+
 // A restacked PR I was asked to review and haven't: two force pushes that only rebased it, with the
 // rebased commit re-dated between them.
 function restackedPull({ requested }) {

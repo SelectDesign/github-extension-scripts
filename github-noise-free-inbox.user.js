@@ -776,6 +776,20 @@
     return covered;
   }
 
+  // What the PR changed in one file, so a rebase onto upstream edits elsewhere in the same file still
+  // compares equal. The file's sha would not: it hashes the whole file. The patch's "@@" hunk headers
+  // are dropped because their line numbers shift when upstream adds or removes lines above. Context
+  // lines stay, so an upstream edit right next to the PR's change still counts as different. GitHub
+  // leaves out the patch for binary and very large files, and those fall back to the file's sha.
+  function fileChange(file) {
+    if (typeof file.patch !== "string") return `sha:${file.sha}`;
+    const hunks = file.patch
+      .split("\n")
+      .map((line) => (line.startsWith("@@") ? "@@" : line))
+      .join("\n");
+    return `patch:${JSON.stringify(hunks)}`;
+  }
+
   // The PR's own changes as of `head`: the diff from where `head` branched off the base branch, and
   // the commits on `head` that the base branch doesn't have. Changes the base branch brought in
   // through a merge or rebase are left out. filesComplete and commitsComplete are false when GitHub
@@ -788,7 +802,7 @@
     );
     const files = (payload.files || [])
       .map((file) =>
-        [file.status, file.previous_filename || "", file.filename, file.sha, file.additions, file.deletions].join(":")
+        [file.status, file.previous_filename || "", file.filename, fileChange(file), file.additions, file.deletions].join(":")
       )
       .sort();
     const commits = (payload.commits || []).map((entry) => ({
