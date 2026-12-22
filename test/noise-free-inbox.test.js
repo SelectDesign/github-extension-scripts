@@ -547,6 +547,56 @@ test("dismisses a review request left over after I approved the current head", a
   );
 });
 
+const BEFORE_REVIEW = "2025-12-31T00:00:00Z";
+const editedComment = (body, { login = "teammate" } = {}) => ({
+  ...comment(login, body, { at: BEFORE_REVIEW }),
+  lastEditedAt: AFTER_REVIEW,
+});
+
+test("keeps an older comment edited after my review to mention me", async () => {
+  const main = activity({
+    reviews: [review("APPROVED", REVIEWED_AT, VIEWER, "r1")],
+    headRefOid: "r1",
+    timeline: [editedComment("@reviewer can you look again?")],
+  });
+  const result = await inspect(compareResponder({}, main));
+  assert.equal(result.noise, false);
+  assert.match(result.steps.at(-1), /^Kept: comment by teammate .* needs your attention\.$/);
+});
+
+test("ignores an older comment edited after my review without mentioning me", async () => {
+  const main = activity({
+    reviews: [review("APPROVED", REVIEWED_AT, VIEWER, "r1")],
+    headRefOid: "r1",
+    timeline: [editedComment("Fixed a typo")],
+  });
+  assert.equal(await verdict(compareResponder({}, main)), true);
+});
+
+test("keeps an older inline comment edited to mention me on a PR I haven't reviewed", async () => {
+  const oldReview = {
+    __typename: "PullRequestReview",
+    createdAt: BEFORE_REVIEW,
+    submittedAt: BEFORE_REVIEW,
+    state: "COMMENTED",
+    body: "",
+    author: { __typename: "User", login: "teammate" },
+    comments: {
+      totalCount: 1,
+      nodes: [
+        {
+          createdAt: BEFORE_REVIEW,
+          lastEditedAt: AFTER_REVIEW,
+          body: "@reviewer thoughts?",
+          author: { __typename: "User", login: "teammate" },
+        },
+      ],
+    },
+  };
+  const timeline = [oldReview, commitNode("m1", BASE_MERGE, { at: REVIEWED_AT, parents: 2 })];
+  assert.equal(await verdict(graphqlResponder({ main: activity({ reviews: [], timeline }) })), false);
+});
+
 test("keeps a PR with no activity since my review when the author re-requested it", async () => {
   const main = activity({
     reviews: [review("APPROVED", REVIEWED_AT, VIEWER, "r1")],

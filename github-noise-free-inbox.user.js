@@ -889,8 +889,31 @@
     return true;
   }
 
-  function meaningfulNodesSince(nodes, sinceMs) {
-    return nodes.filter((node) => nodeTime(node) > sinceMs);
+  // When someone else last edited this comment or review to text that @-mentions the viewer, or 0.
+  // GitHub notifies the viewer about an edit that newly mentions them, and about no other edit.
+  function editedMentionAt(node, login) {
+    if (!login) return 0;
+    const parts = [node, ...(node?.__typename === "PullRequestReview" ? node.comments?.nodes || [] : [])];
+    const times = parts
+      .filter(
+        (part) =>
+          part?.lastEditedAt &&
+          part.author?.login &&
+          part.author.login !== login &&
+          mentionsLogin(String(part.body || ""), login)
+      )
+      .map((part) => Date.parse(part.lastEditedAt) || 0);
+    return Math.max(0, ...times);
+  }
+
+  // When this item last did something the viewer is notified about: when it was posted, or a later
+  // edit that @-mentions them. An older comment edited to mention the viewer counts as new activity.
+  function activityTime(node, login) {
+    return Math.max(nodeTime(node), editedMentionAt(node, login));
+  }
+
+  function meaningfulNodesSince(nodes, sinceMs, login) {
+    return nodes.filter((node) => activityTime(node, login) > sinceMs);
   }
 
   // Code activity is judged against a reference commit when there is one: the commit the viewer
@@ -1028,8 +1051,8 @@
     return false;
   }
 
-  function latestClusterStart(nodes) {
-    const times = nodes.map(nodeTime).filter(Boolean);
+  function latestClusterStart(nodes, login) {
+    const times = nodes.map((node) => activityTime(node, login)).filter(Boolean);
     return times.length ? Math.max(...times) - LATEST_CLUSTER_MS : 0;
   }
 
@@ -1038,21 +1061,21 @@
   // sinceMs is the earliest time the burst's push could reach back to. A commit written before that
   // activity but pushed in the burst is still missed. GitHub doesn't record when an ordinary push
   // happened, and judging every commit on the page would keep nearly every base-merge notification.
-  function latestCluster(nodes) {
-    const start = latestClusterStart(nodes);
+  function latestCluster(nodes, login) {
+    const start = latestClusterStart(nodes, login);
     if (!start) return { sinceMs: 0, nodes: [] };
     const sinceMs = Math.max(
       0,
       ...nodes
         .filter((node) => node.__typename !== "PullRequestCommit")
-        .map(nodeTime)
+        .map((node) => activityTime(node, login))
         .filter((at) => at && at < start)
     );
     return {
       sinceMs,
       nodes: nodes.filter(
         (node) =>
-          nodeTime(node) >= start ||
+          activityTime(node, login) >= start ||
           (node.__typename === "PullRequestCommit" && nodeTime(node) > sinceMs)
       ),
     };
@@ -1527,21 +1550,21 @@
         "Your review is still requested, so a rebase or a merge from another branch can't dismiss this. Only sub-PRs you approved can."
       );
     }
-    const cluster = latestReviewAt ? null : latestCluster(nodes);
+    const cluster = latestReviewAt ? null : latestCluster(nodes, login);
     const sinceMs = latestReviewAt || cluster.sinceMs;
     if (timelineMayBeIncomplete(pull, nodes, sinceMs)) {
       facts.timeline = nodes.map(describeNode);
       return { noise: false, detail: "timeline-truncated", steps: [truncatedStep(sinceMs)], facts };
     }
 
-    const window = latestReviewAt ? meaningfulNodesSince(nodes, latestReviewAt) : cluster.nodes;
+    const window = latestReviewAt ? meaningfulNodesSince(nodes, latestReviewAt, login) : cluster.nodes;
     facts.window = window.map(describeNode);
     steps.push(
       latestReviewAt
         ? `Judged the activity after your ${latestReview.state.toLowerCase()} review at ${latestReview.submittedAt} ` +
             `on ${shortOid(latestReview.commit?.oid)}: ${plural(window.length, "item")}.`
         : "You haven't reviewed this PR, so only the newest burst of activity was judged: " +
-            `items from ${isoTime(latestClusterStart(nodes))} on, plus commits written after ${isoTime(cluster.sinceMs)}. ` +
+            `items from ${isoTime(latestClusterStart(nodes, login))} on, plus commits written after ${isoTime(cluster.sinceMs)}. ` +
             `That's ${plural(window.length, "item")}.`
     );
     const noise = await isBranchUpdateOnly(pr, token, window, {
