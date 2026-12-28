@@ -24,7 +24,10 @@ It dismisses a notification when the only new activity is:
   count as seen. A PR that was merged while your review was still requested also stays, for
   example when the author merged after another reviewer approved and before you looked.
 - **Another branch was merged into the PR branch**, like `Merge branch 'main' into my-feature`.
-- **A force push that only rebased the PR.** The PR's own diff is identical before and after.
+- **A force push that only rebased the PR.** The PR's own diff is identical before and after. In a
+  stack of PRs, rebasing also rewrites the branch this PR is based on. The script then compares the
+  old commit against that branch as it was back then. When the diff did change, the decision log
+  names the files that changed. GitHub can't open the old commit in that case.
 - **Sub-PRs you already approved were merged into this PR's branch.** For example, a feature branch
   PR picks up the squash commit of a smaller PR you approved. If the sub-PR changed after your
   approval (other than merging its base), the notification stays.

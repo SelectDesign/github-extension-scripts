@@ -27,7 +27,9 @@
 //   A PR merged while your review was still requested also stays, since you never saw it.
 // - Code is compared with the commit you last reviewed. When you have not reviewed the PR, it is
 //   compared with the head before the first force push in the newest burst, if there was one.
-// - Rebases are ignored: the PR's own diff is identical before and after.
+// - Rebases are ignored: the PR's own diff is identical before and after. In a stack, where the base
+//   branch is another PR's branch and was rebased too, the diff before is taken against the base
+//   branch as it was back then, since the old commit doesn't sit on the rewritten base.
 // - Merges of another branch into the PR branch ("Merge branch 'main' into …") are ignored.
 // - Neither of those two dismisses an open PR whose author is still waiting on your review (you're a
 //   requested reviewer by name). The notification is the review request, and a rebase doesn't answer it.
@@ -138,8 +140,19 @@
           state
           closedAt
           baseRefName
+          baseRefOid
           headRefName
           headRefOid
+          baseForcePushes: timelineItems(last: 20, itemTypes: [BASE_REF_FORCE_PUSHED_EVENT]) {
+            nodes {
+              __typename
+              ... on BaseRefForcePushedEvent {
+                createdAt
+                beforeCommit { oid }
+                afterCommit { oid }
+              }
+            }
+          }
           reviews(last: 50) {
             nodes {
               state
@@ -615,6 +628,8 @@
       }
       case "HeadRefForcePushedEvent":
         return `force push ${shortOid(node.beforeCommit?.oid)} -> ${shortOid(node.afterCommit?.oid)} (${at})`;
+      case "BaseRefForcePushedEvent":
+        return `base branch force push ${shortOid(node.beforeCommit?.oid)} -> ${shortOid(node.afterCommit?.oid)} (${at})`;
       case "PullRequestReview": {
         const summary = String(node.body || "").trim() ? ", with a summary" : "";
         const inline = node.comments?.totalCount ? `, ${plural(node.comments.totalCount, "inline comment")}` : "";
@@ -799,17 +814,20 @@
   // the commits on `head` that the base branch doesn't have. Changes the base branch brought in
   // through a merge or rebase are left out. filesComplete and commitsComplete are false when GitHub
   // truncated that list, so two different diffs could look the same.
-  async function pullDiffAt(pr, token, baseRefName, head) {
+  // changes maps each file name to what the PR did to it, so two diffs can name the files that differ.
+  async function pullDiffAt(pr, token, base, head) {
     const payload = await apiOk(
       "GET",
-      `/repos/${pr.owner}/${pr.repo}/compare/${baseRefName}...${head}`,
+      `/repos/${pr.owner}/${pr.repo}/compare/${base}...${head}`,
       token
     );
-    const files = (payload.files || [])
-      .map((file) =>
-        [file.status, file.previous_filename || "", file.filename, fileChange(file), file.additions, file.deletions].join(":")
-      )
-      .sort();
+    const changes = new Map(
+      (payload.files || []).map((file) => [
+        file.filename,
+        [file.status, file.previous_filename || "", file.filename, fileChange(file), file.additions, file.deletions].join(":"),
+      ])
+    );
+    const files = [...changes.values()].sort();
     const commits = (payload.commits || []).map((entry) => ({
       oid: entry.sha,
       message: entry.commit?.message,
@@ -817,11 +835,66 @@
     }));
     return {
       fingerprint: `${payload.ahead_by ?? files.length}:${files.join("|")}`,
+      changes,
       fileCount: files.length,
       filesComplete: files.length < COMPARE_FILE_LIMIT,
       commits,
       commitsComplete: commits.length >= (payload.total_commits ?? commits.length),
     };
+  }
+
+  function isSameDiff(before, after) {
+    return before.filesComplete && after.filesComplete && before.fingerprint === after.fingerprint;
+  }
+
+  function filesThatDiffer(before, after) {
+    const names = new Set([...before.changes.keys(), ...after.changes.keys()]);
+    return [...names].filter((name) => before.changes.get(name) !== after.changes.get(name)).sort();
+  }
+
+  function fileList(names, limit = 5) {
+    if (!names.length) return "no file (only the commit count differs)";
+    const shown = names.slice(0, limit).join(", ");
+    return names.length > limit ? `${shown}, and ${names.length - limit} more` : shown;
+  }
+
+  function diffVerdict(before, after) {
+    if (isSameDiff(before, after)) return "identical";
+    const truncated = before.filesComplete && after.filesComplete ? "" : ", but GitHub truncated a file list";
+    return `different in ${plural(filesThatDiffer(before, after).length, "file")}${truncated}`;
+  }
+
+  // Where the base branch stood when the reference commit was the PR's head, for a PR stacked on
+  // another PR's branch. Rebasing the stack rewrites the base branch, so the reference no longer
+  // branches off its current tip. Compared with the current tip, the reference's diff would also
+  // carry the lower PR's whole diff. GitHub records each base force push with the tips before and
+  // after it. The anchor is when a force push made the reference the head. When GitHub didn't
+  // record that push, the anchor is context.referenceAt: your review, or the force push that
+  // replaced the reference. The candidates, most likely first:
+  // - the tip right after the last base force push at or before the anchor,
+  // - the tip right before the first base force push after the anchor,
+  // - when the reference's own push wasn't recorded, the tip right before that last earlier push. A
+  //   stack is often pushed bottom branch first, so the base can be rewritten seconds before the
+  //   push that replaced the reference.
+  // Returns none when the reference's push is known and the base wasn't force pushed after it.
+  function earlierBaseTips(context, referenceOid) {
+    const { baseForcePushes = [], headForcePushes = [], referenceAt = 0, baseRefOid } = context;
+    const becameHeadAt = Math.max(
+      0,
+      ...headForcePushes.filter((node) => node.afterCommit?.oid === referenceOid).map(nodeTime)
+    );
+    const anchor = becameHeadAt || referenceAt;
+    if (!anchor) return [];
+    const earlier = baseForcePushes.filter((node) => nodeTime(node) <= anchor);
+    const later = baseForcePushes.filter((node) => nodeTime(node) > anchor);
+    if (becameHeadAt && !later.length) return [];
+    const lastEarlier = earlier[earlier.length - 1];
+    const tips = [
+      lastEarlier?.afterCommit?.oid,
+      later[0]?.beforeCommit?.oid,
+      becameHeadAt ? null : lastEarlier?.beforeCommit?.oid,
+    ];
+    return [...new Set(tips.filter((oid) => oid && oid !== baseRefOid))];
   }
 
   // True when the PR's code at its current head needs nothing new from someone who saw it at
@@ -842,24 +915,38 @@
         `the head is still ${shortOid(headRefOid)}, the reference commit, so the code hasn't changed`
       );
     }
-    const [before, after] = await Promise.all([
+    let [before, after] = await Promise.all([
       pullDiffAt(pr, token, baseRefName, referenceOid),
       pullDiffAt(pr, token, baseRefName, headRefOid),
     ]);
-    const sameDiff =
-      before.filesComplete && after.filesComplete && before.fingerprint === after.fingerprint;
-    const truncated = before.filesComplete && after.filesComplete ? "" : ", but GitHub truncated a file list";
     note(
       `Compared the PR's own diff against ${baseRefName} at ${shortOid(referenceOid)} (${plural(before.fileCount, "file")}) ` +
-        `and at head ${shortOid(headRefOid)} (${plural(after.fileCount, "file")}): ${sameDiff ? "identical" : "different"}${truncated}.`
+        `and at head ${shortOid(headRefOid)} (${plural(after.fileCount, "file")}): ${diffVerdict(before, after)}.`
     );
-    if (sameDiff) return unchangedCodeVerdict(context, "the diff is unchanged, so the new head is a rebase");
+    if (!isSameDiff(before, after)) {
+      for (const tip of earlierBaseTips(context, referenceOid)) {
+        const candidate = await pullDiffAt(pr, token, tip, referenceOid);
+        note(
+          `${baseRefName} was force pushed after ${shortOid(referenceOid)}, so its diff was compared again against ` +
+            `${baseRefName}'s earlier tip ${shortOid(tip)} (${plural(candidate.fileCount, "file")}): ${diffVerdict(candidate, after)}.`
+        );
+        const closer = filesThatDiffer(candidate, after).length < filesThatDiffer(before, after).length;
+        if (closer || isSameDiff(candidate, after)) before = candidate;
+        if (isSameDiff(before, after)) break;
+      }
+    }
+    if (isSameDiff(before, after)) {
+      return unchangedCodeVerdict(context, "the diff is unchanged, so the new head is a rebase");
+    }
     if (!before.commitsComplete || !after.commitsComplete) {
       note("Kept: GitHub truncated a commit list, so the new commits can't be checked one by one.");
       return false;
     }
     if (!after.commits.some((commit) => commit.oid === referenceOid)) {
-      note(`Kept: the head doesn't descend from ${shortOid(referenceOid)}, so history was rewritten and the diff changed.`);
+      note(
+        `Kept: the head doesn't descend from ${shortOid(referenceOid)}, so history was rewritten, ` +
+          `and the PR's diff changed in ${fileList(filesThatDiffer(before, after))}.`
+      );
       return false;
     }
 
@@ -924,7 +1011,7 @@
     const note = (text) => context.steps?.push(text);
     if (!nodes.length && reviewedOid) {
       note(`Nothing happened after your review, so the code is compared with ${shortOid(reviewedOid)}, the commit you reviewed.`);
-      return codeUnchangedSince(pr, token, reviewedOid, context);
+      return codeUnchangedSince(pr, token, reviewedOid, { ...context, referenceAt: context.reviewedAt });
     }
     if (!nodes.length) {
       note("Kept: there is no activity in the window to judge.");
@@ -956,7 +1043,8 @@
           ? `The window has only commits, force pushes, and ignored events, so the code is compared with ${shortOid(reviewedOid)}, the commit you reviewed.`
           : `The window has only commits, force pushes, and ignored events, so the code is compared with ${shortOid(referenceOid)}, the head before the first force push in the window.`
       );
-      return codeUnchangedSince(pr, token, referenceOid, context);
+      const referenceAt = reviewedOid ? context.reviewedAt : nodeTime(firstPush);
+      return codeUnchangedSince(pr, token, referenceOid, { ...context, referenceAt });
     }
     if (firstPush) {
       note("Kept: GitHub didn't record the head before the force push, so the code can't be compared.");
@@ -1559,6 +1647,8 @@
 
     const window = latestReviewAt ? meaningfulNodesSince(nodes, latestReviewAt, login) : cluster.nodes;
     facts.window = window.map(describeNode);
+    const baseForcePushes = (pull.baseForcePushes?.nodes || []).filter((node) => node?.createdAt);
+    if (baseForcePushes.length) facts.baseForcePushes = baseForcePushes.map(describeNode);
     steps.push(
       latestReviewAt
         ? `Judged the activity after your ${latestReview.state.toLowerCase()} review at ${latestReview.submittedAt} ` +
@@ -1572,7 +1662,11 @@
       ownReview: Boolean(latestReviewAt),
       ownPr: Boolean(login) && pull.author?.login === login,
       reviewedOid: latestReviewAt ? latestReview.commit?.oid : null,
+      reviewedAt: latestReviewAt,
       baseRefName: pull.baseRefName,
+      baseRefOid: pull.baseRefOid,
+      baseForcePushes,
+      headForcePushes: nodes.filter(isForcePushNode),
       headRefName: pull.headRefName,
       headRefOid: pull.headRefOid,
       reviewPending,
