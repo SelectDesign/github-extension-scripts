@@ -455,6 +455,30 @@ test("keeps a stack rebase that changed the PR's lines, naming the file", async 
   assert.match(result.steps.at(-1), /the PR's diff changed in app\.ex\.$/);
 });
 
+test("stops at the base tip my reviewed commit was built on, so an older tip can't match lower-PR changes", async () => {
+  // b1 reached the head through an ordinary push, so GitHub recorded no force push for it. Against
+  // base0, from before the base's earlier rewrite, b1's diff also carries the lower PR's files, and
+  // so does the new head, which pulled those files into this PR. base0 is never compared.
+  const main = activity({
+    reviews: [review("COMMENTED", REVIEWED_AT, VIEWER, "b1")],
+    timeline: [forcePush("b1", "a1")],
+    headRefOid: "a1",
+  });
+  main.data.repository.pullRequest.baseRefOid = "base2";
+  main.data.repository.pullRequest.baseForcePushes = {
+    nodes: [
+      baseForcePush("base0", "base1", "2025-12-31T15:23:51Z"),
+      baseForcePush("base1", "base2", "2026-01-01T23:59:00Z"),
+    ],
+  };
+  const diffs = {
+    "main...b1": pullDiff("f0", [["lower", "Add rebate rows"], ["b1", "Add widget"]], { fileCount: 5 }),
+    "base1...b1": { ...pullDiff("f1", [["b1", "Add widget"]]), behind_by: 0 },
+    "main...a1": pullDiff("f1", [["a1", "Add widget and rebate rows"]], { fileCount: 2 }),
+  };
+  assert.equal(await verdict(compareResponder(diffs, main)), false);
+});
+
 // A restacked PR I was asked to review and haven't: two force pushes that only rebased it, with the
 // rebased commit re-dated between them.
 function restackedPull({ requested }) {

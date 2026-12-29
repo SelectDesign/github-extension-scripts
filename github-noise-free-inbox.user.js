@@ -840,6 +840,8 @@
       filesComplete: files.length < COMPARE_FILE_LIMIT,
       commits,
       commitsComplete: commits.length >= (payload.total_commits ?? commits.length),
+      // True when `base` is an ancestor of `head`, so `head` was built on top of it.
+      baseIsAncestor: payload.behind_by === 0,
     };
   }
 
@@ -933,6 +935,9 @@
         const closer = filesThatDiffer(candidate, after).length < filesThatDiffer(before, after).length;
         if (closer || isSameDiff(candidate, after)) before = candidate;
         if (isSameDiff(before, after)) break;
+        // The reference was built on this tip. An older tip forks below it, so its diff would also
+        // carry lower-PR changes and could match a head that newly brings those changes in.
+        if (candidate.baseIsAncestor) break;
       }
     }
     if (isSameDiff(before, after)) {
