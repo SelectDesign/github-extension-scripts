@@ -1,0 +1,28 @@
+---
+description: Bump @version and add a CHANGELOG entry whenever a userscript changes. Apply when editing any *.user.js file or preparing a commit or PR in this repo.
+globs: "*.user.js"
+alwaysApply: false
+---
+
+# Userscript releases
+
+Each `*.user.js` file updates itself in teammates' browsers from `main`. Tampermonkey only installs
+an update when `@version` goes up. CI runs `node bin/check-userscripts.js --base origin/main`, which
+fails any PR that changes a script without raising its `@version` past the version on `main`.
+
+Every branch that changes a userscript must include, before the PR is opened:
+
+1. A higher `// @version` in the script's metadata block. Compare with `main`, not with the last
+   commit on the branch. Use a patch bump (1.3.0 to 1.3.1) for fixes and a minor bump (1.3.0 to
+   1.4.0) for new rules or features.
+2. A matching `### <version>` section at the top of that script's section in `CHANGELOG.md`. Write
+   it for the people using the script: what behaves differently for them, not how the code changed.
+
+Bump once per PR. When a branch already raised the version past `main`, add to that version's
+changelog entry instead of bumping again.
+
+Run the same check CI runs before pushing:
+
+```bash
+node bin/check-userscripts.js --base origin/main
+```
