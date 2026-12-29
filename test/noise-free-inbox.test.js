@@ -479,6 +479,31 @@ test("stops at the base tip my reviewed commit was built on, so an older tip can
   assert.equal(await verdict(compareResponder(diffs, main)), false);
 });
 
+test("dismisses a merge of the rewritten base into the head I reviewed", async () => {
+  // After the base was rewritten, the author merged it into the head instead of rebasing. Against
+  // the current base, the head still lists old1, a commit the rewrite replaced, and so does b1's
+  // diff against the current base. The diff against the earlier tip base1 is closer but leaves old1
+  // out, so it must not be the commit list the new commits are checked against.
+  const main = activity({
+    reviews: [review("COMMENTED", REVIEWED_AT, VIEWER, "b1")],
+    timeline: [forcePush("b0", "b1", "2025-12-31T15:23:53Z"), commitNode("m1", BASE_MERGE, { parents: 2 })],
+    headRefOid: "m1",
+  });
+  main.data.repository.pullRequest.baseRefOid = "base2";
+  main.data.repository.pullRequest.baseForcePushes = {
+    nodes: [
+      baseForcePush("base0", "base1", "2025-12-31T15:23:51Z"),
+      baseForcePush("base1", "base2", "2026-01-01T23:59:00Z"),
+    ],
+  };
+  const diffs = {
+    "main...b1": pullDiff("f0", [["old1", "Add rebate rows"], ["b1", "Add widget"]], { fileCount: 3 }),
+    "base1...b1": { ...pullDiff("f2", [["b1", "Add widget"]]), behind_by: 0 },
+    "main...m1": pullDiff("f2", [["old1", "Add rebate rows"], ["b1", "Add widget"], ["m1", BASE_MERGE, 2]], { fileCount: 2 }),
+  };
+  assert.equal(await verdict(compareResponder(diffs, main)), true);
+});
+
 // A restacked PR I was asked to review and haven't: two force pushes that only rebased it, with the
 // rebased commit re-dated between them.
 function restackedPull({ requested }) {

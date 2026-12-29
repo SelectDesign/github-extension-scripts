@@ -917,7 +917,7 @@
         `the head is still ${shortOid(headRefOid)}, the reference commit, so the code hasn't changed`
       );
     }
-    let [before, after] = await Promise.all([
+    const [before, after] = await Promise.all([
       pullDiffAt(pr, token, baseRefName, referenceOid),
       pullDiffAt(pr, token, baseRefName, headRefOid),
     ]);
@@ -925,22 +925,26 @@
       `Compared the PR's own diff against ${baseRefName} at ${shortOid(referenceOid)} (${plural(before.fileCount, "file")}) ` +
         `and at head ${shortOid(headRefOid)} (${plural(after.fileCount, "file")}): ${diffVerdict(before, after)}.`
     );
-    if (!isSameDiff(before, after)) {
+    // The reference's diff that comes closest to the head's, possibly against an earlier base tip.
+    // It decides only whether the diff changed and which files changed. The commit checks below use
+    // `before`, because `after.commits` is also relative to the current base.
+    let closest = before;
+    if (!isSameDiff(closest, after)) {
       for (const tip of earlierBaseTips(context, referenceOid)) {
         const candidate = await pullDiffAt(pr, token, tip, referenceOid);
         note(
           `${baseRefName} was force pushed after ${shortOid(referenceOid)}, so its diff was compared again against ` +
             `${baseRefName}'s earlier tip ${shortOid(tip)} (${plural(candidate.fileCount, "file")}): ${diffVerdict(candidate, after)}.`
         );
-        const closer = filesThatDiffer(candidate, after).length < filesThatDiffer(before, after).length;
-        if (closer || isSameDiff(candidate, after)) before = candidate;
-        if (isSameDiff(before, after)) break;
+        const closer = filesThatDiffer(candidate, after).length < filesThatDiffer(closest, after).length;
+        if (closer || isSameDiff(candidate, after)) closest = candidate;
+        if (isSameDiff(closest, after)) break;
         // The reference was built on this tip. An older tip forks below it, so its diff would also
         // carry lower-PR changes and could match a head that newly brings those changes in.
         if (candidate.baseIsAncestor) break;
       }
     }
-    if (isSameDiff(before, after)) {
+    if (isSameDiff(closest, after)) {
       return unchangedCodeVerdict(context, "the diff is unchanged, so the new head is a rebase");
     }
     if (!before.commitsComplete || !after.commitsComplete) {
@@ -950,7 +954,7 @@
     if (!after.commits.some((commit) => commit.oid === referenceOid)) {
       note(
         `Kept: the head doesn't descend from ${shortOid(referenceOid)}, so history was rewritten, ` +
-          `and the PR's diff changed in ${fileList(filesThatDiffer(before, after))}.`
+          `and the PR's diff changed in ${fileList(filesThatDiffer(closest, after))}.`
       );
       return false;
     }
