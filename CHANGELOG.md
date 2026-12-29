@@ -4,6 +4,13 @@ What changed in each release, for the people using the scripts.
 
 ## Noise-Free Inbox
 
+### 1.3.1
+
+- Dismisses a PR in a stack when the whole stack was only rebased. Earlier versions kept it every
+  time, because the rebase also rewrote the branch the PR is based on.
+- When a rebased PR's diff did change, the decision log names the files that changed. GitHub can't
+  open the old commit from the inbox, so this is the only place that says what changed.
+
 ### 1.3.0
 
 First release from this repo. Install it from the [README](README.md#install). If you installed an

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GitHub Noise-Free Inbox
 // @namespace    https://github.com/SelectDesign/github-extension-scripts
-// @version      1.3.0
+// @version      1.3.1
 // @description  Dismisses GitHub PR notifications that need no attention: merged/closed PRs, base-branch merges, rebase-only force pushes, and sub-PRs you already approved landing on a feature branch.
 // @author       SelectDesign
 // @homepageURL  https://github.com/SelectDesign/github-extension-scripts#readme
